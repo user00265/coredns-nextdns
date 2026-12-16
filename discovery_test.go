@@ -358,7 +358,7 @@ func TestDiscoveryQueryPassesThroughNextRcode(t *testing.T) {
 func TestDiscoveryMarksItsOwnContext(t *testing.T) {
 	seen := make(chan bool, 1)
 	d := newDiscoverer()
-	d.resolve = func(ctx context.Context, arpa string, _ dns.ResponseWriter) (string, error) {
+	d.resolve = func(ctx context.Context, _ string, _ dns.ResponseWriter) (string, error) {
 		seen <- isDiscovery(ctx)
 		return "", nil
 	}
@@ -523,7 +523,7 @@ func TestDiscoveryDrainIsBounded(t *testing.T) {
 	}
 }
 
-func TestDiscoveryDrainOnNilIsSafe(t *testing.T) {
+func TestDiscoveryDrainOnNilIsSafe(_ *testing.T) {
 	var d *discoverer
 	d.drain(time.Second) // discovery not configured
 }
@@ -576,7 +576,7 @@ func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 // present panics with "WaitGroup misuse" — inside Done, past the point lookup's
 // recover can help, so it takes the process down. The runtime reports it as
 // "sync: WaitGroup is reused before previous Wait has returned".
-func TestDiscoveryShutdownUnderLoad(t *testing.T) {
+func TestDiscoveryShutdownUnderLoad(_ *testing.T) {
 	for round := range 300 {
 		release := make(chan struct{})
 		s := &stubResolver{names: map[string]string{}, gate: release}

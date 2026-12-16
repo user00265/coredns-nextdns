@@ -145,7 +145,7 @@ func TestServeDNSPreservesQueryID(t *testing.T) {
 }
 
 func TestServeDNSUpstreamFailure(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer ts.Close()
@@ -168,7 +168,7 @@ func TestServeDNSUpstreamFailure(t *testing.T) {
 }
 
 func TestExchangeFailsOverToNextEndpoint(t *testing.T) {
-	dead := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dead := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer dead.Close()
@@ -235,7 +235,7 @@ func TestPassthroughProfile(t *testing.T) {
 	n.viewProfiles["internal"] = passthrough
 
 	called := false
-	n.Next = plugin.HandlerFunc(func(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	n.Next = plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 		called = true
 		m := new(dns.Msg)
 		m.SetReply(r)
