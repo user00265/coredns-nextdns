@@ -167,7 +167,7 @@ func TestCacheSkipsUncacheable(t *testing.T) {
 	c, _ := fakeNextDNS(t, "")
 	mc := newMsgCache(100, c)
 
-	// PTR: RFC 1035 section 7.4 says inverse query results are not cached.
+	// PTR answers are deliberately left out of the cache.
 	ptr := testState("1.0.0.10.in-addr.arpa.", dns.TypePTR)
 	m := new(dns.Msg)
 	m.SetReply(ptr.Req)

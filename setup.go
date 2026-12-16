@@ -264,6 +264,9 @@ func parseTransportDirective(c *caddy.Controller, cfg *parsedConfig) error {
 		if err != nil {
 			return err
 		}
+		if d <= 0 {
+			return c.Errf("timeout must be a positive duration")
+		}
 		cfg.doh.timeout = d
 
 	case "max_idle_conns":
@@ -576,9 +579,20 @@ func applyBootstrap(endpoints, bootstrap []string) []string {
 
 // parsePrefix accepts either a CIDR or a bare address, which is treated as a
 // host route.
+//
+// Client addresses are unmapped before matching, so a v4-mapped prefix becomes
+// the IPv4 prefix it covers: ::ffff:10.0.0.0/104 is 10.0.0.0/8. One shorter than
+// /96 also covers addresses outside ::ffff:0:0/96, which no IPv4 prefix can
+// express, so it is rejected.
 func parsePrefix(s string) (netip.Prefix, error) {
 	if p, err := netip.ParsePrefix(s); err == nil {
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked(), nil
+		if !p.Addr().Is4In6() {
+			return p.Masked(), nil
+		}
+		if p.Bits() < 96 {
+			return netip.Prefix{}, fmt.Errorf("v4-mapped subnet %q must be /96 or longer", s)
+		}
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {

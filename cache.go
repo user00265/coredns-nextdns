@@ -104,7 +104,9 @@ func cacheKey(profile string, state *request.Request) uint64 {
 // get returns a copy of the cached reply for this question, with TTLs counted
 // down, or false when there is nothing usable cached.
 func (mc *msgCache) get(profile string, state *request.Request) (*dns.Msg, bool) {
-	// RFC 1035 section 7.4: results of an inverse query are not cached.
+	// PTR answers are not cached. No RFC requires this: RFC 1035 section 7.4
+	// rules out caching inverse queries (opcode IQUERY), which PTR lookups are
+	// not. It is a policy choice.
 	if state.QType() == dns.TypePTR {
 		return nil, false
 	}

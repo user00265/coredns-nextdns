@@ -256,6 +256,92 @@ lease NOT-AN-IP {
 	}
 }
 
+// ISC dhcpd writes event blocks such as "on commit { ... }" inside a lease. Their
+// closing brace must not end the lease, or the fields after it are lost.
+func TestParseDHCPDLeasesNestedBlocks(t *testing.T) {
+	in := `lease 192.168.1.5 {
+  starts 4 2024/01/01 00:00:00;
+  on commit {
+    set ClientHost = "ignored";
+  }
+  on expiry {
+    on release { }
+  }
+  hardware ethernet 3c:22:fb:11:22:33;
+  client-hostname "laptop";
+}
+lease 192.168.1.6 {
+  client-hostname "printer";
+}
+`
+	got, err := parseDHCPDLeases(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := got[netip.MustParseAddr("192.168.1.5")]
+	if e.name != "laptop" || e.mac.String() != "3c:22:fb:11:22:33" {
+		t.Errorf("got %+v, want the fields after the nested blocks", e)
+	}
+	if n := got[netip.MustParseAddr("192.168.1.6")].name; n != "printer" {
+		t.Errorf("next lease name = %q, want printer", n)
+	}
+}
+
+// dhcpd appends a new block when a lease ends, so a later free or expired block
+// means the address no longer belongs to the device named earlier.
+func TestParseDHCPDLeasesEndedLease(t *testing.T) {
+	in := `lease 192.168.1.5 {
+  binding state active;
+  next binding state free;
+  hardware ethernet 3c:22:fb:11:22:33;
+  client-hostname "old-owner";
+}
+lease 192.168.1.5 {
+  binding state free;
+  hardware ethernet 3c:22:fb:11:22:33;
+  client-hostname "old-owner";
+}
+lease 192.168.1.6 {
+  binding state active;
+  client-hostname "current";
+}
+lease 192.168.1.7 {
+  binding state bootp;
+  client-hostname "bootp-host";
+}
+`
+	got, err := parseDHCPDLeases(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := got[netip.MustParseAddr("192.168.1.5")]; ok {
+		t.Errorf("got %+v for a lease that has since been freed", e)
+	}
+	if n := got[netip.MustParseAddr("192.168.1.6")].name; n != "current" {
+		t.Errorf("active lease name = %q, want current", n)
+	}
+	if n := got[netip.MustParseAddr("192.168.1.7")].name; n != "bootp-host" {
+		t.Errorf("bootp lease name = %q, want bootp-host", n)
+	}
+}
+
+// A client chooses its own hostname, so a brace inside the quoted value must not
+// count as block structure.
+func TestParseDHCPDLeasesBraceInHostname(t *testing.T) {
+	in := `lease 192.168.1.5 {
+  client-hostname "evil}";
+  hardware ethernet 3c:22:fb:11:22:33;
+}
+`
+	got, err := parseDHCPDLeases(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := got[netip.MustParseAddr("192.168.1.5")]; e.mac.String() != "3c:22:fb:11:22:33" {
+		t.Errorf("got %+v, want the MAC after the quoted brace", e)
+	}
+}
+
 // A row whose flags field does not parse is not a row to trust.
 func TestReadARPRejectsMalformedFlags(t *testing.T) {
 	dir := t.TempDir()

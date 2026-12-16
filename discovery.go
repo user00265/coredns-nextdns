@@ -310,9 +310,11 @@ func (d *discoverer) drain(maxWait time.Duration) {
 		d.wg.Wait()
 		close(done)
 	}()
+	t := time.NewTimer(maxWait)
+	defer t.Stop()
 	select {
 	case <-done:
-	case <-time.After(maxWait):
+	case <-t.C:
 		log.Warningf("Device discovery lookups still running after %s, abandoning them", maxWait)
 	}
 }

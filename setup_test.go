@@ -218,6 +218,8 @@ func TestSetupBadOptions(t *testing.T) {
 		{`cache_ttl 30m 10s`},
 		{`cache notanumber`},
 		{`timeout notaduration`},
+		{`timeout 0s`},
+		{`timeout -1s`},
 		{`max_concurrent -1`},
 		{`device_ip maybe`},
 		{`discovery`},
@@ -230,6 +232,34 @@ func TestSetupBadOptions(t *testing.T) {
 		if _, err := parseNextDNS(caddy.NewTestController("dns", input)); err == nil {
 			t.Errorf("expected an error for:\n%s", input)
 		}
+	}
+}
+
+// A client address arrives unmapped, so a v4-mapped prefix has to become the
+// IPv4 prefix it covers. Unmapping the address while keeping the IPv6 length
+// produced an invalid prefix that matched nothing.
+func TestParsePrefixV4Mapped(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"::ffff:10.0.0.0/104", "10.0.0.0/8"},
+		{"::ffff:10.0.0.1/128", "10.0.0.1/32"},
+		{"::ffff:10.0.0.1", "10.0.0.1/32"},
+		{"10.1.2.3/8", "10.0.0.0/8"},
+		{"2001:db8::1/32", "2001:db8::/32"},
+	} {
+		got, err := parsePrefix(tc.in)
+		if err != nil {
+			t.Errorf("parsePrefix(%q): %v", tc.in, err)
+			continue
+		}
+		if got.String() != tc.want {
+			t.Errorf("parsePrefix(%q) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+
+	// A mapped prefix shorter than the mapping itself covers more than IPv4,
+	// and there is no IPv4 prefix that means the same thing.
+	if _, err := parsePrefix("::ffff:0.0.0.0/80"); err == nil {
+		t.Error("expected an error for a v4-mapped prefix shorter than /96")
 	}
 }
 

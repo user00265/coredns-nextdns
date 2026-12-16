@@ -467,6 +467,105 @@ func TestBootstrapUnionAcrossSharedHost(t *testing.T) {
 	conn.Close()
 }
 
+// An address that drops SYNs must not use up the whole query timeout. exchange
+// dials under a context that expires after c.timeout, so a per-dial timeout of
+// the same length left nothing for the addresses after a blackholed one.
+func TestBootstrapBlackholeDoesNotStarveNextAddress(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	const timeout = 600 * time.Millisecond
+	c, err := newDOHClient(dohOptions{
+		endpoints: []string{"https://localhost:" + port + "#203.0.113.1,127.0.0.1"},
+		timeout:   timeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := c.dial(ctx, "tcp", "localhost:"+port)
+	if err != nil {
+		t.Fatalf("dial failed; the blackholed address used up the budget for the live one: %v", err)
+	}
+	conn.Close()
+}
+
+// When the caller has already given up, the addresses were never really tried.
+// Counting them as failed would blame healthy addresses and log an outage that
+// did not happen.
+func TestBootstrapCancelledDialBlamesNoAddress(t *testing.T) {
+	c, err := newDOHClient(dohOptions{
+		endpoints: []string{"https://cancel.example#127.0.0.1"},
+		timeout:   time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(bootstrapFailCount.WithLabelValues("cancel.example", "127.0.0.1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, dialErr := c.dial(ctx, "tcp", "cancel.example:443"); dialErr == nil {
+		t.Fatal("dial with a cancelled context succeeded")
+	}
+
+	if got := testutil.ToFloat64(bootstrapFailCount.WithLabelValues("cancel.example", "127.0.0.1")) - before; got != 0 {
+		t.Errorf("bootstrap failures counted = %v, want 0 for a dial the caller cancelled", got)
+	}
+	c.bootMu.Lock()
+	failing := c.bootFailing["cancel.example"]
+	c.bootMu.Unlock()
+	if failing {
+		t.Error("host marked as failing after a cancelled dial")
+	}
+}
+
+// With every address blackholed, the last one's share of the budget ends when
+// the query's deadline does. That is a real outage and must still be counted
+// and logged, not mistaken for the caller giving up.
+func TestBootstrapAllBlackholedIsReportedUnderDeadline(t *testing.T) {
+	c, err := newDOHClient(dohOptions{
+		endpoints: []string{"https://blackhole.example#203.0.113.1,203.0.113.2"},
+		timeout:   400 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(bootstrapFailCount.WithLabelValues("blackhole.example", "203.0.113.2"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if _, dialErr := c.dial(ctx, "tcp", "blackhole.example:443"); dialErr == nil {
+		t.Fatal("dial to blackholed addresses succeeded")
+	}
+
+	if got := testutil.ToFloat64(bootstrapFailCount.WithLabelValues("blackhole.example", "203.0.113.2")) - before; got != 1 {
+		t.Errorf("failures counted for the last address = %v, want 1", got)
+	}
+	c.bootMu.Lock()
+	failing := c.bootFailing["blackhole.example"]
+	c.bootMu.Unlock()
+	if !failing {
+		t.Error("an all-blackholed host was not marked as failing")
+	}
+}
+
 func TestEndpointAddrsFilterByNetwork(t *testing.T) {
 	ep, err := parseEndpoint("https://dns.nextdns.io#45.90.28.0,2a07:a8c0::")
 	if err != nil {

@@ -104,60 +104,123 @@ func parseDnsmasqLeases(r io.Reader) (map[netip.Addr]deviceInfo, error) {
 
 // parseDHCPDLeases reads an ISC dhcpd leases file. Only the last lease block for
 // an address matters, and dhcpd appends, so later blocks overwrite earlier ones.
+//
+// A lease can contain event blocks such as "on commit { ... }", so the lease
+// ends at the brace that matches its opening one, not at the first "}". Only
+// statements directly inside the lease are read; anything in a nested block
+// belongs to that block.
+//
+// dhcpd also appends a block when a lease ends. If the last block for an
+// address is free, expired, released or abandoned, the address no longer
+// belongs to the device named in the earlier blocks, so it is dropped.
 func parseDHCPDLeases(r io.Reader) (map[netip.Addr]deviceInfo, error) {
 	out := map[netip.Addr]deviceInfo{}
 
 	var (
-		cur   netip.Addr
-		info  deviceInfo
-		inTag bool
+		cur     netip.Addr
+		info    deviceInfo
+		state   string
+		depth   int
+		inLease bool
 	)
+	finish := func() {
+		inLease = false
+		switch state {
+		case "", "active", "bootp":
+			if info.name != "" || len(info.mac) > 0 {
+				out[cur] = info
+			}
+		default:
+			delete(out, cur)
+		}
+	}
+
 	s := bufio.NewScanner(r)
 	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		switch {
-		case strings.HasPrefix(line, "lease ") && strings.HasSuffix(line, "{"):
+		line, opens, closes := scanDHCPDLine(s.Text())
+
+		if strings.HasPrefix(line, "lease ") && opens > 0 {
 			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
 			addr, err := netip.ParseAddr(fields[1])
 			if err != nil {
 				// Do not leave the previous lease open, or the fields that
 				// follow get attributed to the previous lease's address.
-				inTag = false
+				inLease = false
 				continue
 			}
-			cur, info, inTag = addr.Unmap(), deviceInfo{}, true
-
-		case !inTag:
+			cur, info, state, inLease = addr.Unmap(), deviceInfo{}, "", true
+			depth = opens - closes
+			if depth <= 0 {
+				finish()
+			}
 			continue
+		}
+		if !inLease {
+			continue
+		}
 
-		case line == "}":
-			if info.name != "" || len(info.mac) > 0 {
-				out[cur] = info
-			}
-			inTag = false
-
-		case strings.HasPrefix(line, "client-hostname "):
-			info.name = unquote(strings.TrimSuffix(strings.TrimPrefix(line, "client-hostname "), ";"))
-
-		case strings.HasPrefix(line, "hostname "):
-			if info.name == "" {
-				info.name = unquote(strings.TrimSuffix(strings.TrimPrefix(line, "hostname "), ";"))
-			}
-
-		case strings.HasPrefix(line, "hardware ethernet "):
-			v := strings.TrimSuffix(strings.TrimPrefix(line, "hardware ethernet "), ";")
-			if mac, err := net.ParseMAC(strings.TrimSpace(v)); err == nil {
-				info.mac = mac
-			}
+		if depth == 1 {
+			readDHCPDStatement(line, &info, &state)
+		}
+		depth += opens - closes
+		if depth <= 0 {
+			finish()
 		}
 	}
 	return out, s.Err()
+}
+
+// readDHCPDStatement applies one statement from directly inside a lease block.
+func readDHCPDStatement(line string, info *deviceInfo, state *string) {
+	value := func(prefix string) string {
+		return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, prefix), ";"))
+	}
+	switch {
+	case strings.HasPrefix(line, "client-hostname "):
+		info.name = unquote(value("client-hostname "))
+
+	case strings.HasPrefix(line, "hostname "):
+		if info.name == "" {
+			info.name = unquote(value("hostname "))
+		}
+
+	case strings.HasPrefix(line, "hardware ethernet "):
+		if mac, err := net.ParseMAC(value("hardware ethernet ")); err == nil {
+			info.mac = mac
+		}
+
+	case strings.HasPrefix(line, "binding state "):
+		*state = value("binding state ")
+	}
+}
+
+// scanDHCPDLine trims a line of a dhcpd leases file, cuts any comment, and
+// counts the braces in it. Quoted strings are skipped for both: a client picks
+// its own hostname, so a "#" or "}" inside one is data, not syntax.
+func scanDHCPDLine(raw string) (line string, opens, closes int) {
+	end := len(raw)
+	inQuote, escaped := false, false
+scan:
+	for i := range len(raw) {
+		c := raw[i]
+		switch {
+		case escaped:
+			escaped = false
+		case inQuote && c == '\\':
+			escaped = true
+		case c == '"':
+			inQuote = !inQuote
+		case inQuote:
+		case c == '#':
+			end = i
+			break scan
+		case c == '{':
+			opens++
+		case c == '}':
+			closes++
+		}
+	}
+	return strings.TrimSpace(raw[:end]), opens, closes
 }
 
 func unquote(s string) string {

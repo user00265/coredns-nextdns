@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -63,6 +64,11 @@ const (
 	defaultMaxIdleConns  = 16
 	defaultTLSHandshake  = 5 * time.Second
 	defaultIdleConnTimeo = 90 * time.Second
+
+	// minDialBudget is the least time one bootstrap address gets when the time
+	// left is shared out, so a long address list cannot shrink each try below
+	// what a TCP handshake needs.
+	minDialBudget = 100 * time.Millisecond
 )
 
 var (
@@ -255,18 +261,45 @@ func (c *dohClient) dial(ctx context.Context, network, addr string) (net.Conn, e
 	}
 
 	var lastErr error
-	for _, ip := range boot {
-		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+	for i, ip := range boot {
+		conn, dialErr := c.dialOne(ctx, d, network, net.JoinHostPort(ip, port), len(boot)-i)
 		if dialErr == nil {
 			c.noteBootstrap(host, false, nil)
 			return conn, nil
 		}
+		// The caller cancelled, so this address was cut short and the rest were
+		// never tried. Blaming them would count healthy addresses as failed and
+		// log an outage that did not happen.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, fmt.Errorf("dialing %s: %w", host, ctx.Err())
+		}
 		lastErr = dialErr
 		bootstrapFailCount.WithLabelValues(host, ip).Inc()
+		// The query's deadline has passed. This address had all the time that
+		// was left, so its failure counts, but the ones after it get no try.
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	c.noteBootstrap(host, true, lastErr)
 
 	return nil, fmt.Errorf("all bootstrap addresses for %s failed, refusing to fall back to the system resolver: %w", host, lastErr)
+}
+
+// dialOne dials one bootstrap address with an equal share of the time left for
+// this and the remaining addresses. Each address used to get the full query
+// timeout, so an address that drops SYNs used up all of it and the addresses
+// after it were tried with an expired context.
+func (c *dohClient) dialOne(ctx context.Context, d *net.Dialer, network, addr string, left int) (net.Conn, error) {
+	remaining := c.timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining = time.Until(deadline)
+	}
+	budget := max(remaining/time.Duration(left), minDialBudget)
+
+	attemptCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return d.DialContext(attemptCtx, network, addr)
 }
 
 // noteBootstrap logs a change in whether a host's bootstrap addresses are all
