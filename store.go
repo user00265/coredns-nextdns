@@ -32,7 +32,7 @@ const shards = 256
 // Capacity is divided across the shards and rounded up, so the real ceiling is
 // capacity rounded up to a whole number of shards. Since a shard cannot hold
 // less than one entry, a store never holds fewer than `shards` entries however
-// small the requested capacity — asking for 100 gets you 256, not 100.
+// small the requested capacity: a request for 100 gets 256.
 func newStore(capacity int) *store {
 	s := &store{}
 	size := (capacity + shards - 1) / shards

@@ -273,8 +273,8 @@ func TestSetupDeviceIDMacNeedsSource(t *testing.T) {
 	}
 }
 
-// The "#addr" suffix only survives the Corefile tokenizer when quoted —
-// unquoted, caddy takes it for a comment and the bootstrap silently vanishes.
+// The "#addr" suffix only survives the Corefile tokenizer when quoted.
+// Unquoted, caddy takes it for a comment and drops the bootstrap without error.
 func TestSetupPerEndpointBootstrap(t *testing.T) {
 	n, err := parseNextDNS(caddy.NewTestController("dns",
 		corefile(`endpoint "https://dns1.nextdns.io#45.90.28.0" "https://dns2.nextdns.io#45.90.30.0"`)))
@@ -291,9 +291,9 @@ func TestSetupPerEndpointBootstrap(t *testing.T) {
 		}
 	}
 
-	// Unquoted, the suffix is gone by the time the plugin sees it — but for a
-	// NextDNS hostname the well-known table backfills, so the mistake no longer
-	// leaves the endpoint depending on another resolver.
+	// Unquoted, the suffix is gone by the time the plugin sees it, but for a
+	// NextDNS hostname the well-known table backfills the addresses, so the
+	// endpoint does not end up depending on another resolver.
 	n, err = parseNextDNS(caddy.NewTestController("dns",
 		corefile(`endpoint https://dns1.nextdns.io#45.90.28.0`)))
 	if err != nil {
@@ -357,8 +357,8 @@ func TestSetupDeviceModelValidation(t *testing.T) {
 	}
 }
 
-// Options that only tune a feature must be rejected without it, so a typo does
-// not hide behind a server that starts and quietly ignores the line.
+// Options that only tune a feature must be rejected without it, so a typo is not
+// hidden by a server that starts and ignores the line.
 func TestSetupTuningNeedsItsFeature(t *testing.T) {
 	for _, options := range [][]string{
 		{`cache_ttl 30s 10m`},                   // no cache
@@ -383,9 +383,9 @@ func TestSetupTuningNeedsItsFeature(t *testing.T) {
 }
 
 // The warning that pairs the cache plugin with multi-profile routing has to
-// count the routes this block can actually take, not the ones configured — a
-// shared snippet imported into several view blocks configures many and reaches
-// one.
+// count the routes this block can take, which can be fewer than it configures:
+// a shared snippet imported into several view blocks configures many and
+// reaches one.
 func TestReachableRoutes(t *testing.T) {
 	shared := func() *NextDNS {
 		n := New()
@@ -423,8 +423,8 @@ func TestReachableRoutes(t *testing.T) {
 			return n
 		}, "", 2},
 
-		// Passthrough is a route: those clients get an unfiltered answer, which
-		// is exactly the difference the cache would erase.
+		// Passthrough is a route: those clients get an unfiltered answer, and
+		// that is the difference the cache would erase.
 		{"passthrough counts", func() *NextDNS {
 			n := New()
 			n.profile = "abc123"

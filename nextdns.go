@@ -1,11 +1,11 @@
 // Package nextdns implements a CoreDNS plugin that resolves queries through the
 // NextDNS DNS-over-HTTPS endpoint.
 //
-// Every query is enriched with the identity of the client that asked it — the
+// Every query is enriched with the identity of the client that asked it: the
 // device name (when it can be discovered), a stable per-profile device ID, the
-// device model and the device's LAN IP — so that queries show up attributed to
-// the right device in the NextDNS logs and analytics instead of collapsing into
-// a single "unnamed device" for the whole resolver.
+// device model and the device's LAN IP. Queries then show up attributed to the
+// right device in the NextDNS logs and analytics instead of collapsing into a
+// single "unnamed device" for the whole resolver.
 //
 // The profile a query is sent to can be overridden per view, per client subnet,
 // or by any plugin that publishes the "nextdns/profile" metadata label.
@@ -106,9 +106,9 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 
 	// A reverse lookup this plugin issued for device discovery has come back
 	// around through the chain. Nothing ahead of us answered it, so offer it to
-	// whatever is behind us — a reverse zone is just as legitimately served by a
-	// plugin below this one — but never send it to NextDNS, and never enrich it,
-	// which is what would make the discovery recurse.
+	// whatever is behind us, since a plugin below this one may serve the reverse
+	// zone. Never send it to NextDNS and never enrich it, because that would make
+	// the discovery recurse.
 	if isDiscovery(ctx) {
 		rc, err := plugin.NextOrFailure(pluginName, n.Next, ctx, w, r)
 		if err == nil || plugin.ClientWrite(rc) {
@@ -130,11 +130,11 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		return plugin.NextOrFailure(pluginName, n.Next, ctx, w, r)
 	}
 
-	// The cache is consulted before the device is identified, because what the
-	// device identity is *for* is the request to NextDNS. An answer served from
-	// here sends nothing upstream, so holding the query for a cold device name
-	// would buy nothing and cost the client the wait. The lookup still runs —
-	// unheld — so the name is published for the log and warm for the next miss.
+	// The cache is consulted before the device is identified, because the device
+	// identity is only used in the request to NextDNS. An answer served from here
+	// sends nothing upstream, so holding the query for a cold device name would
+	// only make the client wait. The lookup still runs, without holding the
+	// query, so the name is published for the log and warm for the next miss.
 	if n.cache != nil {
 		if m, ok := n.cache.get(profile, &state); ok {
 			cacheHits.WithLabelValues(server).Inc()
@@ -144,14 +144,14 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		cacheMisses.WithLabelValues(server).Inc()
 	}
 
-	// Going upstream: this is the query the name is attached to, so it is worth
-	// waiting a moment for.
+	// This query goes upstream with the name attached, so it waits briefly for a
+	// cold lookup.
 	ci := n.devices.lookup(ctx, &state, profile, true)
 	n.publish(ctx, profile, ci)
 
-	// Only the upstream exchange is worth limiting, so the slot is taken after
-	// the cache has had its say. Taking it earlier let a burst of cache hits —
-	// which never touch the upstream — refuse queries servable from memory.
+	// Only the upstream exchange is limited, so the slot is taken after the
+	// cache lookup. Taking it earlier let a burst of cache hits, which never
+	// touch the upstream, refuse queries servable from memory.
 	if n.maxConcurrent > 0 {
 		count := atomic.AddInt64(&n.concurrent, 1)
 		defer atomic.AddInt64(&n.concurrent, -1)
@@ -168,9 +168,10 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		return dns.RcodeServerFailure, plugin.Error(pluginName, err)
 	}
 
-	// A reply that does not answer the question we asked is not usable, and must
-	// never reach the cache. Count it: an upstream or an on-path device answering
-	// the wrong question is otherwise invisible in both logs and metrics.
+	// A reply that does not answer the question we asked is not usable and must
+	// never reach the cache. It is counted because an upstream or an on-path
+	// device answering the wrong question is otherwise invisible in both logs
+	// and metrics.
 	if !state.Match(m) {
 		mismatchCount.WithLabelValues(server).Inc()
 		formerr := new(dns.Msg)
@@ -189,9 +190,9 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 // reply writes m out as the answer to state.
 //
 // It does not size or truncate: the server hands every plugin a writer already
-// wrapped in request.NewScrubWriter, which does both on the way out. Restoring
-// the ID is still ours to do — the query goes upstream with ID 0, and nothing
-// downstream puts the client's back.
+// wrapped in request.NewScrubWriter, which does both on the way out. It does
+// restore the ID: the query goes upstream with ID 0, and nothing downstream
+// puts the client's back.
 func (n *NextDNS) reply(state *request.Request, m *dns.Msg, server, profile string) (int, error) {
 	responseCount.WithLabelValues(server, profile, rcode.ToString(m.Rcode)).Inc()
 
@@ -252,9 +253,9 @@ func (n *NextDNS) publish(ctx context.Context, profile string, ci ClientInfo) {
 	}
 	metadata.SetValueFunc(ctx, "nextdns/profile-used", func() string { return profile })
 
-	// Publish only what was actually determined. An empty value would render as
-	// a blank in a log line, where the convention — and what is far easier to
-	// parse — is a "-" for a label that is not there.
+	// Publish only what was determined. An empty value would render as a blank
+	// in a log line, where the convention (and the easier form to parse) is a
+	// "-" for a label that is not there.
 	for label, v := range map[string]string{
 		"nextdns/device-id":    ci.ID,
 		"nextdns/device-name":  ci.Name,
@@ -269,17 +270,17 @@ func (n *NextDNS) publish(ctx context.Context, profile string, ci ClientInfo) {
 
 // reachableRoutes returns the distinct ways a query can be answered in this
 // server block. A route is a profile ID, or passthrough for the queries handed
-// to the next plugin — passthrough counts, because an unfiltered answer differs
+// to the next plugin. Passthrough counts because an unfiltered answer differs
 // from a NextDNS-filtered one exactly as much as two profiles differ from each
 // other.
 //
 // view is the name of the view bound to this block, empty if it has none.
 // CoreDNS binds at most one view per block and sets it on every query the block
-// handles, and the view a query is matched against comes from nowhere else — so
+// handles, and the view a query is matched against comes from nowhere else. So
 // when that view names a profile it is the only profile reachable here, and the
-// other view_profile entries are dead config. Excluding them rather than
-// counting them is what makes a shared snippet imported into several view
-// blocks come out single-routed, and it is exact rather than a guess.
+// other view_profile entries are dead config. Excluding them makes a shared
+// snippet imported into several view blocks come out single-routed, and the
+// result is exact.
 func (n *NextDNS) reachableRoutes(view string) []string {
 	if view != "" {
 		if p, ok := n.viewProfiles[view]; ok {

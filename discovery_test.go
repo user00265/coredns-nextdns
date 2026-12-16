@@ -159,8 +159,8 @@ func TestDiscoveryExpiry(t *testing.T) {
 	d.entries[addr("192.168.1.5")] = discoveryEntry{name: "laptop.lan.", expires: time.Now().Add(-time.Second)}
 	d.mu.Unlock()
 
-	// An expired entry is still served while its refresh runs, rather than the
-	// device losing its name for the duration of a lookup.
+	// An expired entry is still served while its refresh runs, so the device
+	// keeps its name for the duration of a lookup.
 	if got := d.name(context.Background(), addr("192.168.1.5"), testLocal, true); got != "laptop.lan." {
 		t.Errorf("got %q during refresh, want the stale name", got)
 	}
@@ -307,8 +307,8 @@ func TestDiscoveryQueryIsNeverSentUpstream(t *testing.T) {
 	}
 }
 
-// A reverse zone can legitimately be served by a plugin behind this one, so the
-// guard has to offer the query onward rather than swallowing it.
+// A reverse zone can be served by a plugin behind this one, so the guard has to
+// pass the query on to it.
 func TestDiscoveryQueryCanBeAnsweredByNext(t *testing.T) {
 	c, captured := fakeNextDNS(t, "")
 	n := newTestPlugin(t, c, "abc123")
@@ -458,8 +458,8 @@ func TestDiscoveryPanicIsContained(t *testing.T) {
 	d.name(context.Background(), addr("192.168.1.5"), testLocal, true)
 	settle(t, d)
 
-	// Survived, released its in-flight slot, and negative-cached so a panicking
-	// resolver cannot be re-entered on every single query.
+	// The process survived, the in-flight slot was released, and the address was
+	// negative-cached so a panicking resolver is not re-entered on every query.
 	d.mu.Lock()
 	inflight, entries := len(d.inflight), len(d.entries)
 	d.mu.Unlock()
@@ -471,7 +471,7 @@ func TestDiscoveryPanicIsContained(t *testing.T) {
 	}
 }
 
-// Shutdown must join detached lookups, not abandon them.
+// Shutdown must wait for detached lookups to finish.
 func TestDiscoveryDrainJoinsInflight(t *testing.T) {
 	release := make(chan struct{})
 	finished := make(chan struct{})
@@ -529,8 +529,9 @@ func TestDiscoveryDrainOnNilIsSafe(_ *testing.T) {
 }
 
 // Queries can still be in flight when the server shuts down. A lookup starting
-// then would call wg.Add concurrently with wg.Wait, which panics inside Done —
-// past the point lookup's recover can help, so it kills the process.
+// then would call wg.Add concurrently with wg.Wait, which panics inside Done.
+// That is past the point where lookup's recover can help, so it kills the
+// process.
 func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 	release := make(chan struct{})
 	s := &stubResolver{gate: release}
@@ -569,11 +570,11 @@ func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 	<-waited
 }
 
-// The same thing hammered, shaped to hit the actual race: a waiter is
-// registered while one lookup is genuinely in flight, then that lookup finishes
-// at the same moment new lookups try to start. Before the closing guard, an Add
-// landing in the window where Done takes the counter to zero with a waiter
-// present panics with "WaitGroup misuse" — inside Done, past the point lookup's
+// The same scenario repeated many times, shaped to hit the race: a waiter is
+// registered while one lookup is in flight, then that lookup finishes at the
+// same moment new lookups try to start. Before the closing guard, an Add landing
+// in the window where Done takes the counter to zero with a waiter present
+// panics with "WaitGroup misuse" inside Done, past the point where lookup's
 // recover can help, so it takes the process down. The runtime reports it as
 // "sync: WaitGroup is reused before previous Wait has returned".
 func TestDiscoveryShutdownUnderLoad(_ *testing.T) {
@@ -659,7 +660,7 @@ func TestExternalResolverFailsOverOnBadRcode(t *testing.T) {
 	}
 }
 
-// NXDOMAIN is a real answer — this address has no name — so it must not fail
+// NXDOMAIN is a real answer (this address has no name), so it must not fail
 // over to another resolver that might invent one.
 func TestExternalResolverAcceptsNXDOMAIN(t *testing.T) {
 	var secondCalled atomic.Bool
@@ -703,15 +704,15 @@ func TestInternalResolverWithoutServer(t *testing.T) {
 	}
 }
 
-// The point of the hold: a device's very first query is attributed too, instead
-// of going out bare and showing up in the NextDNS log as an unnamed ID.
+// The hold lets a device's first query be attributed too, so it does not go out
+// bare and show up in the NextDNS log as an unnamed ID.
 func TestDiscoveryWaitAttributesTheFirstQuery(t *testing.T) {
 	s := &stubResolver{names: map[string]string{"5.1.168.192.in-addr.arpa.": "laptop.lan."}}
 	d := newTestDiscoverer(s)
 	d.wait = 2 * time.Second
 
 	if got := d.name(context.Background(), addr("192.168.1.5"), testLocal, true); got != "laptop.lan." {
-		t.Errorf("first query = %q, want the name — the hold should have caught it", got)
+		t.Errorf("first query = %q, want the name: the hold should have caught it", got)
 	}
 	settle(t, d)
 	if got := s.calls.Load(); got != 1 {
@@ -785,8 +786,8 @@ func TestDiscoveryWaitSkippedWhenAnameIsKnown(t *testing.T) {
 	}
 }
 
-// Concurrent queries from one device share the single lookup, and all of them
-// are released by it — not just whichever one happened to start it.
+// Concurrent queries from one device share the single lookup, and it releases
+// all of them, including the ones that did not start it.
 func TestDiscoveryWaitSharedAcrossConcurrentQueries(t *testing.T) {
 	release := make(chan struct{})
 	s := &stubResolver{

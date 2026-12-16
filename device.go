@@ -147,10 +147,10 @@ func newDeviceDB() *deviceDB {
 // compared and stored: v4-mapped addresses unwrapped, and the interface zone
 // dropped.
 //
-// The zone matters. request.IP returns it verbatim, so a link-local client
-// arrives as "fe80::1%eth0" — and netip.Prefix.Contains is false for any
-// address carrying a zone, so such a client would match no client_profile and
-// no device_name, and the zone would travel to NextDNS in X-Device-Ip.
+// request.IP returns the zone verbatim, so a link-local client arrives as
+// "fe80::1%eth0". netip.Prefix.Contains is false for any address carrying a
+// zone, so such a client would match no client_profile and no device_name, and
+// the zone would travel to NextDNS in X-Device-Ip.
 func clientAddr(ip string) (netip.Addr, bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -194,8 +194,8 @@ func (d *deviceDB) lookup(ctx context.Context, state *request.Request, profile s
 	ci.Name = normalizeName(info.name)
 
 	if len(info.mac) >= 6 {
-		// Only the OUI is sent: enough for NextDNS to show a vendor, not enough
-		// to identify the device globally.
+		// Only the OUI is sent. NextDNS can show a vendor from it, but it does
+		// not identify the device globally.
 		ci.Model = "mac:" + info.mac.String()[:8]
 	}
 	if d.model != "" {
@@ -227,8 +227,8 @@ func (d *deviceDB) deviceID(profile string, addr netip.Addr, mac net.HardwareAdd
 }
 
 // shortID derives a 5 character, non-reversible, per-profile device identifier
-// from a stable device key (MAC or IP). Mixing the profile ID into the hash is
-// what NextDNS recommends: it means the same device cannot be correlated across
+// from a stable device key (MAC or IP). Mixing the profile ID into the hash, as
+// NextDNS recommends, means the same device cannot be correlated across
 // profiles from its ID alone. This matches the derivation used by the official
 // nextdns client, so a device keeps the same ID if you switch between them.
 func shortID(profile string, key []byte) string {
@@ -316,9 +316,9 @@ func (d *deviceDB) start() {
 
 func (d *deviceDB) stop() {
 	d.once.Do(func() { close(d.done) })
-	// Detached reverse lookups are the one thing here that outlives the ticker,
-	// so join them rather than leaving them running against a server that is
-	// going away.
+	// Detached reverse lookups are the only work here that outlives the ticker,
+	// so wait for them instead of leaving them running against a server that is
+	// shutting down.
 	d.discovery.drain(shutdownGrace)
 }
 
@@ -346,16 +346,16 @@ func (d *deviceDB) refresh() {
 
 	d.mu.Lock()
 	d.learned = learned
-	// Remember every MAC seen this round. An address only ever gives up its
-	// binding to a *different* MAC — the device on that address actually
-	// changed — never to the entry merely ageing out of the ARP table.
+	// Remember every MAC seen this round. An address gives up its binding only
+	// when a different MAC appears on it (the device on that address changed),
+	// never when the entry ages out of the ARP table.
 	for addr, info := range learned {
 		if len(info.mac) == 0 {
 			continue
 		}
 		if _, known := d.bindings[addr]; !known && len(d.bindings) >= d.maxBindings {
-			// Drop an arbitrary binding rather than growing without bound. The
-			// cost is that one device may fall back to an IP derived ID.
+			// Drop an arbitrary binding to keep the map bounded. The evicted
+			// device may fall back to an IP derived ID.
 			for k := range d.bindings {
 				delete(d.bindings, k)
 				break

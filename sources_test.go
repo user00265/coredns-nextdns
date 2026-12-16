@@ -154,8 +154,8 @@ func TestDeviceRefreshMerges(t *testing.T) {
 	}
 }
 
-// The ARP table is a cache, not a record: Linux drops entries for devices that
-// have been quiet. A device's identity must not change just because its ARP
+// The ARP table is a cache: Linux drops entries for devices that have been
+// quiet. A device's identity must not change just because its ARP
 // entry aged out, or it splits into two devices in the NextDNS logs.
 func TestDeviceIDSurvivesARPExpiry(t *testing.T) {
 	dir := t.TempDir()
@@ -186,7 +186,7 @@ func TestDeviceIDSurvivesARPExpiry(t *testing.T) {
 		t.Errorf("Model changed from %q to %q when the ARP entry expired", warm.Model, cold.Model)
 	}
 
-	// A genuinely different device on that address does take it over.
+	// A different device on that address does take it over.
 	os.WriteFile(path, []byte(header+
 		"192.168.1.5      0x1         0x2         aa:bb:cc:dd:ee:ff     *        br0\n"), 0o644)
 	d.refresh()
@@ -342,7 +342,7 @@ func TestParseDHCPDLeasesBraceInHostname(t *testing.T) {
 	}
 }
 
-// A row whose flags field does not parse is not a row to trust.
+// A row whose flags field does not parse must be rejected.
 func TestReadARPRejectsMalformedFlags(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "arp")

@@ -196,7 +196,7 @@ func readDHCPDStatement(line string, info *deviceInfo, state *string) {
 
 // scanDHCPDLine trims a line of a dhcpd leases file, cuts any comment, and
 // counts the braces in it. Quoted strings are skipped for both: a client picks
-// its own hostname, so a "#" or "}" inside one is data, not syntax.
+// its own hostname, so a "#" or "}" inside one is part of the data.
 func scanDHCPDLine(raw string) (line string, opens, closes int) {
 	end := len(raw)
 	inQuote, escaped := false, false
@@ -232,8 +232,8 @@ func unquote(s string) string {
 }
 
 // readARP reads the kernel ARP table so that a device keeps a stable identity
-// across DHCP lease changes. Linux only; on other platforms the file is simply
-// absent and MAC based identity degrades to IP based identity.
+// across DHCP lease changes. Linux only; on other platforms the file is absent
+// and MAC based identity degrades to IP based identity.
 func readARP(path string) (map[netip.Addr]deviceInfo, error) {
 	fh, err := os.Open(path)
 	if err != nil {

@@ -29,7 +29,7 @@ func TestInstanceGaugesDoNotOverwriteEachOther(t *testing.T) {
 		t.Errorf("block A reports %v, want 7", got)
 	}
 	if got := testutil.ToFloat64(devicesKnown.WithLabelValues("dns://:53", "example.net.", "")); got != 3 {
-		t.Errorf("block B reports %v, want 3 — the blocks are sharing a series", got)
+		t.Errorf("block B reports %v, want 3: the blocks are sharing a series", got)
 	}
 }
 
@@ -63,7 +63,7 @@ func TestGaugeLifecycleAcrossReload(t *testing.T) {
 		t.Errorf("%d series after the delete, want only the unrelated block's", n)
 	}
 	if got := testutil.ToFloat64(devicesKnown.WithLabelValues("dns://:1053", ".", "iot")); got != 9 {
-		t.Errorf("unrelated block's series = %v, want 9 — it was disturbed", got)
+		t.Errorf("unrelated block's series = %v, want 9: it was disturbed", got)
 	}
 
 	// Reload abandoned: the instance keeps serving, so its series comes back.

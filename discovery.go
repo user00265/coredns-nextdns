@@ -16,24 +16,24 @@ import (
 
 // Device discovery by reverse DNS.
 //
-// ARP tables and DHCP lease files are not available to every deployment — a
+// Not every deployment can read ARP tables or DHCP lease files: a
 // containerised CoreDNS, or one that does not sit on the client's segment, has
-// neither. What every deployment does have is a resolver, and on most networks
-// the DHCP server already publishes its leases as PTR records. So: ask for the
-// PTR of the client address and use that as the device name.
+// neither. Every deployment does have a resolver, and on most networks the DHCP
+// server already publishes its leases as PTR records. So the plugin asks for
+// the PTR of the client address and uses that as the device name.
 //
-// Two things make this safe to do on the query path.
+// Two properties make this safe to do on the query path.
 //
-// It is asynchronous. A device name is decoration on a log line, not part of
-// the answer, and it is not worth making a client wait for it. A cold miss
-// returns no name and schedules the lookup; by the time that device asks its
-// next question the name is there.
+// It is asynchronous. A device name only labels a log line and is not part of
+// the answer, so a client should not have to wait for it. A cold miss returns
+// no name and schedules the lookup; by the time that device asks its next
+// question the name is there.
 //
 // It cannot recurse. A reverse lookup issued here is marked on its context, and
-// ServeDNS refuses to touch a marked query: it will not enrich it, and it will
-// not send it to NextDNS. Without that, the internal resolver would route the
-// PTR query back through this same plugin, which would try to discover the name
-// of the client that asked it, forever.
+// ServeDNS neither enriches a marked query nor sends it to NextDNS. Without
+// that, the internal resolver would route the PTR query back through this same
+// plugin, which would try to discover the name of the client that asked it,
+// forever.
 
 type (
 	// discoveryKey marks a context as belonging to a reverse lookup this plugin
@@ -68,11 +68,11 @@ type (
 		//
 		// A WaitGroup requires that an Add which takes the counter up from zero
 		// happens before any Wait. Queries can still be in flight when the server
-		// shuts down, so that ordering is not free here: closing is what buys it.
-		// Without it, an Add racing the last Done panics inside Done ("WaitGroup is
-		// reused before previous Wait has returned") — and that panic is not covered
-		// by lookup's recover, because the deferred Done runs after it. It would
-		// take down the whole process.
+		// shuts down, so that ordering is not guaranteed here; the closing flag
+		// provides it. Without it, an Add racing the last Done panics inside Done
+		// ("WaitGroup is reused before previous Wait has returned"). lookup's
+		// recover does not cover that panic, because the deferred Done runs after
+		// it, so the panic would take down the whole process.
 		wg sync.WaitGroup
 
 		mu sync.Mutex
@@ -87,8 +87,8 @@ type (
 
 	// discoveryWriter is the dns.ResponseWriter for a reverse lookup this plugin
 	// issues. The lookup runs after the query that triggered it has already been
-	// answered, so it cannot borrow that query's writer — the server is free to
-	// have recycled it. This carries a snapshot of the addresses instead and
+	// answered, so it cannot borrow that query's writer: the server may have
+	// recycled it by then. This carries a snapshot of the addresses instead and
 	// discards anything written to it.
 	discoveryWriter struct {
 		local, remote net.Addr
@@ -136,8 +136,8 @@ func newDiscoverer() *discoverer {
 // name returns the discovered name for addr.
 //
 // On a cold miss it starts the lookup and holds the query for up to wait, so
-// that a device's very first query is attributed too — that first query is
-// often the one you most want to see named, and letting it go out bare is what
+// that a device's very first query is attributed too. That first query is
+// often the one you most want to see named, and sending it without a name
 // makes a new device show up in the NextDNS log as a bare ID.
 //
 // The hold is bounded three ways: by wait, by the caller's context, and by the
@@ -146,7 +146,7 @@ func newDiscoverer() *discoverer {
 // and the refresh runs behind it.
 // mayHold says whether the caller is willing to be held while a cold lookup
 // runs. A query the cache can already answer is not: it sends nothing upstream,
-// so there is no name for the hold to attach to and the wait would be pure
+// so there is no name for the hold to attach to and the wait would only add
 // latency.
 func (d *discoverer) name(ctx context.Context, addr netip.Addr, local net.Addr, mayHold bool) string {
 	if d == nil || d.resolve == nil {
@@ -276,8 +276,8 @@ func (d *discoverer) store(addr netip.Addr, name string, ttl time.Duration) {
 	d.mu.Lock()
 	if _, exists := d.entries[addr]; !exists && len(d.entries) >= d.max {
 		// The table is keyed by client address, so its size is not entirely up
-		// to us. Drop an arbitrary entry rather than growing without bound; the
-		// worst case is one extra lookup for whoever got dropped.
+		// to us. Drop an arbitrary entry to keep the table bounded; the worst
+		// case is one extra lookup for the dropped address.
 		for k := range d.entries {
 			delete(d.entries, k)
 			break
@@ -290,9 +290,9 @@ func (d *discoverer) store(addr netip.Addr, name string, ttl time.Duration) {
 	d.labels.set(discoveryEntries, float64(n))
 }
 
-// drain blocks until the in-flight lookups finish, or until maxWait elapses. The
-// bound matters because a lookup can only be as slow as its own timeout, but
-// shutdown should not be hostage to a resolver that never answers at all.
+// drain blocks until the in-flight lookups finish, or until maxWait elapses.
+// Each lookup is bounded by its own timeout, but shutdown should not depend on
+// a resolver that never answers at all.
 func (d *discoverer) drain(maxWait time.Duration) {
 	if d == nil {
 		return
@@ -363,7 +363,7 @@ func externalResolver(addrs []string) resolveFunc {
 			}
 			// A resolver that answers SERVFAIL has not answered the question, so
 			// move on to the next one. ptrName treats a genuine NXDOMAIN as an
-			// answer — this address has no name — and does not fail over on it.
+			// answer (this address has no name) and does not fail over on it.
 			name, err := ptrName(m)
 			if err != nil {
 				lastErr = err

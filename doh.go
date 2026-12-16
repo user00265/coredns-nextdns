@@ -73,17 +73,17 @@ const (
 
 var (
 	// defaultEndpoints is the NextDNS anycast DoH service, with the well known
-	// anycast addresses used to bootstrap the connection. Bootstrapping matters
-	// here: this plugin *is* the resolver, so it cannot rely on the system resolver
-	// to look up dns.nextdns.io without creating a startup dependency loop.
+	// anycast addresses used to bootstrap the connection. This plugin is the
+	// resolver, so it cannot rely on the system resolver to look up
+	// dns.nextdns.io without creating a startup dependency loop.
 	defaultEndpoints = []string{
 		"https://dns.nextdns.io#45.90.28.0,2a07:a8c0::,45.90.30.0,2a07:a8c1::",
 	}
 
 	// wellKnownBootstrap gives the NextDNS hostnames their anycast addresses, so an
 	// endpoint written by hostname still reaches NextDNS without a prior DNS
-	// lookup. These are the addresses the official nextdns client uses; note dns1
-	// and dns2 are deliberately different halves of the set, not the whole of it.
+	// lookup. These are the addresses the official nextdns client uses; dns1 and
+	// dns2 each get a different half of the set.
 	wellKnownBootstrap = map[string][]string{
 		"dns.nextdns.io":  {"45.90.28.0", "2a07:a8c0::", "45.90.30.0", "2a07:a8c1::"},
 		"dns1.nextdns.io": {"45.90.28.0", "2a07:a8c0::"},
@@ -179,8 +179,8 @@ func newDOHClient(o dohOptions) (*dohClient, error) {
 		}
 		if len(ep.bootstrap) == 0 {
 			// A NextDNS hostname written without bootstrap addresses still gets
-			// them, so the common configuration does not quietly depend on
-			// another resolver. Anything explicit already won.
+			// them, so the common configuration does not silently depend on
+			// another resolver. Explicit addresses take precedence.
 			ep.bootstrap = append([]string(nil), wellKnownBootstrap[ep.host]...)
 		}
 		c.endpoints = append(c.endpoints, ep)
@@ -195,11 +195,10 @@ func newDOHClient(o dohOptions) (*dohClient, error) {
 		ServerName: o.tlsServerName,
 	}
 	c.hc = &http.Client{
-		// A DoH POST has no business being redirected, and following one is
-		// actively harmful here: Go copies custom headers across a redirect to a
-		// different host, stripping only Authorization and Cookie. That would
-		// hand the device's LAN IP, name and ID to whatever host the redirect
-		// names.
+		// A DoH POST should not be redirected, and following one here leaks
+		// data: Go copies custom headers across a redirect to a different host,
+		// stripping only Authorization and Cookie. That would hand the device's
+		// LAN IP, name and ID to whatever host the redirect names.
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -220,14 +219,14 @@ func newDOHClient(o dohOptions) (*dohClient, error) {
 // than through the system resolver.
 //
 // When an endpoint declares bootstrap addresses and they all fail, this gives
-// up rather than falling back to a hostname dial. The fallback is not a safety
-// net here, it is a trap: on a machine whose resolv.conf points at this very
-// server, resolving the endpoint hostname sends a query back into this plugin,
-// which dials again, and every client query then holds a goroutine and a socket
-// for the whole timeout — at exactly the moment the upstream is already down.
+// up rather than falling back to a hostname dial. On a machine whose
+// resolv.conf points at this server, resolving the endpoint hostname sends a
+// query back into this plugin, which dials again, and every client query then
+// holds a goroutine and a socket for the whole timeout while the upstream is
+// already down.
 //
-// A plain dial is still correct for a host that declared nothing, which is all
-// the caller has to go on.
+// A host that declared no bootstrap addresses still gets a plain dial, since
+// the caller has nothing else to go on.
 func (c *dohClient) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: c.timeout, KeepAlive: defaultKeepalive}
 
@@ -287,9 +286,9 @@ func (c *dohClient) dial(ctx context.Context, network, addr string) (net.Conn, e
 }
 
 // dialOne dials one bootstrap address with an equal share of the time left for
-// this and the remaining addresses. Each address used to get the full query
-// timeout, so an address that drops SYNs used up all of it and the addresses
-// after it were tried with an expired context.
+// this and the remaining addresses. With the full query timeout per address,
+// an address that drops SYNs would use all of it and the addresses after it
+// would be tried with an expired context.
 func (c *dohClient) dialOne(ctx context.Context, d *net.Dialer, network, addr string, left int) (net.Conn, error) {
 	remaining := c.timeout
 	if deadline, ok := ctx.Deadline(); ok {

@@ -26,8 +26,8 @@ func TestShortID(t *testing.T) {
 		t.Errorf("shortID is not stable: %q then %q", id, again)
 	}
 
-	// Mixing the profile in is what stops a device being correlated across
-	// profiles, so the same device must hash differently under another profile.
+	// Mixing in the profile stops a device being correlated across profiles,
+	// so the same device must hash differently under another profile.
 	if other := shortID("def456", ip); other == id {
 		t.Errorf("shortID collides across profiles: %q", id)
 	}

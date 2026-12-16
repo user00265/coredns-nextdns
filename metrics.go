@@ -9,7 +9,7 @@ import (
 // metricLabels is one instance's values for instanceLabels, captured at startup.
 //
 // Without them the gauges would be a single unlabelled series per process, so
-// every server block — and every instance still alive across a reload — would
+// every server block, and every instance still alive across a reload, would
 // write over the others' values.
 type metricLabels struct {
 	servers []string // one per listen address; each carries the same value
@@ -20,8 +20,8 @@ type metricLabels struct {
 var (
 	// instanceLabels identify the plugin instance a gauge value came from. The
 	// counters take their server label from the request context, but these gauges
-	// are written off the request path — from a refresh ticker, from a detached
-	// lookup — where there is no context to take it from.
+	// are written off the request path (from a refresh ticker or a detached
+	// lookup), where there is no context to take it from.
 	instanceLabels = []string{"server", "zone", "view"}
 
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{

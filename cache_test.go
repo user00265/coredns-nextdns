@@ -46,8 +46,8 @@ func TestCacheRoundTrip(t *testing.T) {
 	}
 }
 
-// The whole point of this cache: two profiles can legitimately have different
-// answers for the same question, because they can have different blocklists.
+// The cache is scoped per profile: two profiles can have different answers for
+// the same question, because they can have different blocklists.
 func TestCacheIsProfileScoped(t *testing.T) {
 	c, _ := fakeNextDNS(t, "")
 	mc := newMsgCache(100, c)
@@ -176,7 +176,7 @@ func TestCacheSkipsUncacheable(t *testing.T) {
 		t.Error("PTR response was cached")
 	}
 
-	// SERVFAIL and friends are not answers worth remembering.
+	// SERVFAIL and other failures are not cached.
 	state := testState("broken.example.", dns.TypeA)
 	fail := new(dns.Msg)
 	fail.SetRcode(state.Req, dns.RcodeServerFailure)
@@ -286,8 +286,8 @@ func TestServeDNSCacheSeparatesProfiles(t *testing.T) {
 	}
 }
 
-// Capacity is spread across shards, so it has to round up rather than floor —
-// a floor plus a per-shard minimum used to turn "cache 100" into room for 1024.
+// Capacity is spread across shards, so it has to round up. Flooring plus a
+// per-shard minimum used to turn "cache 100" into room for 1024.
 func TestStoreCapacity(t *testing.T) {
 	for _, tc := range []struct{ ask, want int }{
 		{10000, 10240}, // 40 per shard, rounded up from 39.06
@@ -301,7 +301,7 @@ func TestStoreCapacity(t *testing.T) {
 		}
 	}
 
-	// The old floor of 4 per shard is what made small caches 10x too big.
+	// The old floor of 4 per shard made small caches 10x too big.
 	if got := newStore(100).capacity(); got >= 1024 {
 		t.Errorf("newStore(100) capacity = %d, want well under the old 1024", got)
 	}
@@ -328,9 +328,9 @@ func TestStoreEviction(t *testing.T) {
 }
 
 // The cache key is a 64-bit non-cryptographic hash, so two different questions
-// can land on the same key. A hit must be verified against the question that
-// was actually asked, not trusted — otherwise the wrong answer is served, and
-// served convincingly, because the reply echoes back whatever was asked.
+// can land on the same key. A hit must be checked against the question that
+// was asked. Otherwise the wrong answer is served, and it looks correct because
+// the reply echoes back whatever was asked.
 func TestCacheVerifiesHitsAgainstTheQuestion(t *testing.T) {
 	c, _ := fakeNextDNS(t, "")
 	mc := newMsgCache(100, c)

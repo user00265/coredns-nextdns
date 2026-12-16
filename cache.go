@@ -15,10 +15,10 @@ type (
 	// msgCache is a profile-aware response cache.
 	//
 	// It exists because the stock cache plugin keys on the question alone. That is
-	// correct when a server block resolves to a single NextDNS profile — the usual
-	// case, including one server block per view — but wrong the moment a single
-	// block routes different clients to different profiles: two profiles can have
-	// different blocklists, so the same question legitimately has two different
+	// correct when a server block resolves to a single NextDNS profile (the usual
+	// case, including one server block per view), but wrong when a single block
+	// routes different clients to different profiles: two profiles can have
+	// different blocklists, so the same question has two different valid
 	// answers. Keying on the profile as well keeps them apart.
 	//
 	// Entries are also invalidated when NextDNS reports that a profile's
@@ -58,8 +58,8 @@ const (
 	defaultCacheMaxTTL   = 1 * time.Hour
 )
 
-// matches reports whether this entry actually answers the question asked, as
-// opposed to merely hashing to the same key.
+// matches reports whether this entry answers the question asked, rather than
+// only hashing to the same key.
 func (e *cacheEntry) matches(profile string, state *request.Request) bool {
 	return e.profile == profile &&
 		e.qname == state.Name() &&
@@ -104,9 +104,9 @@ func cacheKey(profile string, state *request.Request) uint64 {
 // get returns a copy of the cached reply for this question, with TTLs counted
 // down, or false when there is nothing usable cached.
 func (mc *msgCache) get(profile string, state *request.Request) (*dns.Msg, bool) {
-	// PTR answers are not cached. No RFC requires this: RFC 1035 section 7.4
-	// rules out caching inverse queries (opcode IQUERY), which PTR lookups are
-	// not. It is a policy choice.
+	// PTR answers are not cached, as a policy choice. No RFC requires this:
+	// RFC 1035 section 7.4 rules out caching inverse queries (opcode IQUERY),
+	// which PTR lookups are not.
 	if state.QType() == dns.TypePTR {
 		return nil, false
 	}

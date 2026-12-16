@@ -7,8 +7,8 @@ import (
 )
 
 // TestMain fails the package if any test leaves a goroutine behind. Device
-// discovery detaches goroutines from the query that triggered them, which is
-// exactly the shape that leaks if the shutdown path is wrong.
+// discovery detaches goroutines from the query that triggered them, and those
+// leak if the shutdown path is wrong.
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m,
 		// net/http keeps its idle-connection reaper alive for the process.

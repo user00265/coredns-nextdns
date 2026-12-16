@@ -41,7 +41,7 @@ type parsedConfig struct {
 	reloadOn bool
 }
 
-// profileRe is deliberately permissive: NextDNS profile IDs are short
+// profileRe is permissive: NextDNS profile IDs are short
 // alphanumeric strings, and the value is interpolated into a URL path.
 var profileRe = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
 
@@ -73,9 +73,9 @@ func setup(c *caddy.Controller) error {
 		// option here does not help: a query the cache plugin answers never
 		// reaches this plugin at all.
 		//
-		// The view name is only known now — MakeServers fills it in after every
-		// plugin's setup has run — and it is what tells us how many of the
-		// configured routes this particular block can actually take.
+		// The view name is only known now (MakeServers fills it in after every
+		// plugin's setup has run), and it determines how many of the configured
+		// routes this block can take.
 		cfg := dnsserver.GetConfig(c)
 		if routes := n.reachableRoutes(cfg.ViewName); len(routes) > 1 {
 			if h := cfg.Handler("cache"); h != nil {
@@ -90,7 +90,7 @@ func setup(c *caddy.Controller) error {
 	// A successful reload starts the new instance before stopping the old one,
 	// so a delete in OnShutdown would remove the series the new instance had
 	// just written. OnRestart runs on the old instance before the new one
-	// exists, which is the moment that is actually safe.
+	// exists, so the delete is safe there.
 	c.OnRestart(func() error {
 		n.deleteGauges()
 		return nil
@@ -117,9 +117,9 @@ func metricLabelsFor(cfg *dnsserver.Config) metricLabels {
 }
 
 // validDeviceModel keeps an operator-supplied model from being something an
-// HTTP header cannot carry. It is deliberately looser than a device name —
-// NextDNS documents models like "iPhone 12 Pro", and the MAC-derived form
-// contains colons — but it still has to be printable ASCII.
+// HTTP header cannot carry. It is looser than a device name, because NextDNS
+// documents models like "iPhone 12 Pro" and the MAC-derived form contains
+// colons, but it still has to be printable ASCII.
 func validDeviceModel(m string) error {
 	if m == "" || len(m) > maxNameLen {
 		return fmt.Errorf("device_model %q must be 1 to %d characters", m, maxNameLen)
@@ -526,10 +526,10 @@ func finalizeConfig(cfg *parsedConfig) (*NextDNS, error) {
 	}
 
 	// An endpoint named by hostname with nothing to bootstrap from has to be
-	// resolved by whatever resolver the host has — which may be this server,
-	// which cannot answer until it has resolved the endpoint. Worth saying out
-	// loud, not least because the Corefile makes it easy to do by accident: the
-	// "#addr" suffix is eaten as a comment unless the endpoint is quoted.
+	// resolved by whatever resolver the host has. That may be this server,
+	// which cannot answer until it has resolved the endpoint. The Corefile makes
+	// this easy to do by accident: the "#addr" suffix is eaten as a comment
+	// unless the endpoint is quoted.
 	for _, ep := range client.endpoints {
 		if len(ep.bootstrap) == 0 && net.ParseIP(ep.host) == nil {
 			log.Warningf("Endpoint %s has no bootstrap address, so reaching it depends on another resolver. "+

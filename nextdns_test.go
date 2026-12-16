@@ -363,7 +363,7 @@ func TestBootstrapDialDoesNotFallBack(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 
 	c, err := newDOHClient(dohOptions{
-		// localhost resolves, and the listener is up — only the bootstrap
+		// localhost resolves and the listener is up. Only the bootstrap
 		// address is unreachable.
 		endpoints: []string{"https://localhost:" + port + "#203.0.113.1"},
 		timeout:   200 * time.Millisecond,
@@ -378,7 +378,7 @@ func TestBootstrapDialDoesNotFallBack(t *testing.T) {
 		t.Errorf("err = %v, want it to name the refused fallback", dialErr)
 	}
 
-	// A host that declared nothing still gets a plain dial — that is all we have.
+	// A host that declared nothing still gets a plain dial, the only option.
 	c2, err := newDOHClient(dohOptions{
 		endpoints: []string{"https://localhost:" + port},
 		timeout:   2 * time.Second,
@@ -394,7 +394,7 @@ func TestBootstrapDialDoesNotFallBack(t *testing.T) {
 }
 
 // A NextDNS hostname written without bootstrap addresses still gets them, so
-// the ordinary configuration does not quietly depend on another resolver.
+// the ordinary configuration does not depend on another resolver.
 func TestWellKnownBootstrapIsFilledIn(t *testing.T) {
 	c, err := newDOHClient(dohOptions{endpoints: []string{
 		"https://dns.nextdns.io",
@@ -772,9 +772,9 @@ func TestServeDNSLeavesScrubbingToTheServer(t *testing.T) {
 	}
 }
 
-// The warning is bounded to once, but once per plugin instance — a package
-// level sync.Once would let one server block permanently silence the
-// diagnostic for every other block and for every later reload.
+// The warning is logged at most once per plugin instance. A package level
+// sync.Once would let one server block permanently silence the diagnostic for
+// every other block and for every later reload.
 func TestInvalidProfileWarningIsPerInstance(t *testing.T) {
 	var buf bytes.Buffer
 	stdlog.SetOutput(&buf)
@@ -801,13 +801,13 @@ func TestInvalidProfileWarningIsPerInstance(t *testing.T) {
 	// A second instance has its own budget.
 	warn(newTestPlugin(t, c, "default1"))
 	if got := strings.Count(buf.String(), "Ignoring invalid"); got != 2 {
-		t.Errorf("logged %d times across two instances, want 2 — the second instance was silenced by the first", got)
+		t.Errorf("logged %d times across two instances, want 2: the second instance was silenced by the first", got)
 	}
 }
 
 // An upstream answering a question we did not ask is not usable. It must not
-// reach the cache, and it must be visible — it was previously silent in both
-// logs and metrics.
+// reach the cache, and it must show up in logs and metrics, where it used to
+// be silent.
 func TestServeDNSCountsMismatchedReplies(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -855,9 +855,9 @@ func TestServeDNSCountsMismatchedReplies(t *testing.T) {
 }
 
 // request.IP returns the interface zone verbatim for a link-local client, and
-// netip.Prefix.Contains is false for any address carrying one — so a zoned
-// client used to match no client_profile and no device_name, and shipped the
-// zone to NextDNS in X-Device-Ip.
+// netip.Prefix.Contains is false for any address carrying one. A zoned client
+// used to match no client_profile and no device_name, and shipped the zone to
+// NextDNS in X-Device-Ip.
 func TestZonedAndMappedClientAddresses(t *testing.T) {
 	for _, tc := range []struct{ remote, want string }{
 		{"[fe80::1%eth0]:5353", "fe80::1"},
@@ -888,7 +888,7 @@ func TestZonedAndMappedClientAddresses(t *testing.T) {
 	state := &request.Request{W: w, Req: q}
 
 	if got := n.profileFor(context.Background(), state); got != "linklo" {
-		t.Errorf("profile = %q, want linklo — the zone stopped the prefix matching", got)
+		t.Errorf("profile = %q, want linklo: the zone stopped the prefix matching", got)
 	}
 
 	ci := n.devices.lookup(context.Background(), state, "abc123", true)
@@ -975,14 +975,14 @@ func withView(ctx context.Context, name string) context.Context {
 }
 
 // A cached answer sends nothing upstream, so there is no request for a device
-// name to ride on. Holding the query for a cold lookup would be pure latency.
+// name to ride on. Holding the query for a cold lookup would only add latency.
 func TestServeDNSCacheHitDoesNotHoldForDiscovery(t *testing.T) {
 	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.cache = newMsgCache(100, c)
 
 	// A discovery resolver that never answers, with a hold long enough that
-	// waiting on it would be unmistakable.
+	// waiting on it would be obvious.
 	stall := make(chan struct{})
 	defer close(stall)
 	n.devices.discovery = newDiscoverer()
@@ -1016,7 +1016,7 @@ func TestServeDNSCacheHitDoesNotHoldForDiscovery(t *testing.T) {
 		t.Fatalf("got %v, want the cached answer", rec.Msg)
 	}
 	if captured.calls.Load() != 0 {
-		t.Errorf("upstream called %d times, want 0 — the answer was already cached", captured.calls.Load())
+		t.Errorf("upstream called %d times, want 0: the answer was already cached", captured.calls.Load())
 	}
 	// The identity is still published for the log, minus the name nobody could
 	// discover.
