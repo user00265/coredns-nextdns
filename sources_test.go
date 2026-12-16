@@ -139,17 +139,17 @@ func TestDeviceRefreshMerges(t *testing.T) {
 	d.files = []*deviceFile{lf, hf}
 	d.refresh()
 
-	if got := lookupIP(d, "192.168.1.5", "abc123"); got.Name != "laptop" || got.Model == "" {
+	if got := lookupIP(d, "192.168.1.5"); got.Name != "laptop" || got.Model == "" {
 		t.Errorf("got %+v, want name and model from the lease file", got)
 	}
-	if got := lookupIP(d, "192.168.1.6", "abc123"); got.Name != "printer" {
+	if got := lookupIP(d, "192.168.1.6"); got.Name != "printer" {
 		t.Errorf("got %+v, want printer from the hosts file", got)
 	}
 
 	// A missing source must not wipe out the sources that do work.
 	d.files = append(d.files, &deviceFile{path: filepath.Join(dir, "gone"), format: "hosts"})
 	d.refresh()
-	if got := lookupIP(d, "192.168.1.5", "abc123"); got.Name != "laptop" {
+	if got := lookupIP(d, "192.168.1.5"); got.Name != "laptop" {
 		t.Errorf("got %+v after a failing source, want the entry to survive", got)
 	}
 }
@@ -169,8 +169,8 @@ func TestDeviceIDSurvivesARPExpiry(t *testing.T) {
 	d.useARP, d.arpPath = true, path
 	d.refresh()
 
-	warm := lookupIP(d, "192.168.1.5", "abc123")
-	if warm.ID != shortID("abc123", mustMAC("3c:22:fb:11:22:33")) {
+	warm := lookupIP(d, "192.168.1.5")
+	if warm.ID != shortID("abc123", testMAC()) {
 		t.Fatalf("ID = %q, want the MAC derived ID", warm.ID)
 	}
 
@@ -178,7 +178,7 @@ func TestDeviceIDSurvivesARPExpiry(t *testing.T) {
 	os.WriteFile(path, []byte(header), 0o644)
 	d.refresh()
 
-	cold := lookupIP(d, "192.168.1.5", "abc123")
+	cold := lookupIP(d, "192.168.1.5")
 	if cold.ID != warm.ID {
 		t.Errorf("ID changed from %q to %q when the ARP entry expired", warm.ID, cold.ID)
 	}
@@ -191,7 +191,7 @@ func TestDeviceIDSurvivesARPExpiry(t *testing.T) {
 		"192.168.1.5      0x1         0x2         aa:bb:cc:dd:ee:ff     *        br0\n"), 0o644)
 	d.refresh()
 
-	if got := lookupIP(d, "192.168.1.5", "abc123"); got.ID == warm.ID {
+	if got := lookupIP(d, "192.168.1.5"); got.ID == warm.ID {
 		t.Error("a new MAC on the same address did not take over the binding")
 	}
 }
@@ -200,7 +200,7 @@ func TestMergeKeepsFilledFields(t *testing.T) {
 	m := map[netip.Addr]deviceInfo{}
 	addr := netip.MustParseAddr("10.0.0.1")
 
-	merge(m, addr, deviceInfo{name: "laptop", mac: mustMAC("3c:22:fb:11:22:33")})
+	merge(m, addr, deviceInfo{name: "laptop", mac: testMAC()})
 	merge(m, addr, deviceInfo{}) // an empty later entry must not blank it out
 
 	if m[addr].name != "laptop" || m[addr].mac == nil {
@@ -263,7 +263,8 @@ func TestReadARPRejectsMalformedFlags(t *testing.T) {
 	os.WriteFile(path, []byte(
 		"IP address       HW type     Flags       HW address            Mask     Device\n"+
 			"192.168.1.5      0x1         garbage     3c:22:fb:11:22:33     *        br0\n"+
-			"192.168.1.6      0x1         0x2         3c:22:fb:11:22:44     *        br0\n"), 0o644)
+			"192.168.1.6      0x1         0x2         3c:22:fb:11:22:44     *        br0\n",
+	), 0o644)
 
 	got, err := readARP(path)
 	if err != nil {
@@ -290,10 +291,10 @@ func TestBindingsAreBounded(t *testing.T) {
 
 	// Each round presents a fresh set of addresses, as an attacker cycling
 	// source addresses through the neighbour table would.
-	for round := 0; round < 20; round++ {
+	for round := range 20 {
 		var b strings.Builder
 		b.WriteString(header)
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			fmt.Fprintf(&b, "10.0.%d.%d      0x1  0x2  3c:22:fb:11:%02x:%02x  *  br0\n",
 				round, i, round, i)
 		}

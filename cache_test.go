@@ -8,7 +8,6 @@ import (
 	"github.com/coredns/coredns/plugin/pkg/dnstest"
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/coredns/coredns/request"
-
 	"github.com/miekg/dns"
 )
 
@@ -115,7 +114,7 @@ func TestCacheTTLCountsDown(t *testing.T) {
 
 	// And past the end of its life it is gone.
 	e.stored = e.stored.Add(-300 * time.Second)
-	if _, ok := mc.get("abc123", state); ok {
+	if _, hit := mc.get("abc123", state); hit {
 		t.Error("expired entry was served")
 	}
 }
@@ -236,11 +235,11 @@ func TestCacheReturnsCopies(t *testing.T) {
 }
 
 func TestServeDNSUsesCache(t *testing.T) {
-	c, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.cache = newMsgCache(100, c)
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		rec := dnstest.NewRecorder(&test.ResponseWriter{})
 		if _, err := n.ServeDNS(context.Background(), rec, query("example.org.", dns.TypeA)); err != nil {
 			t.Fatal(err)
@@ -249,7 +248,7 @@ func TestServeDNSUsesCache(t *testing.T) {
 			t.Fatalf("query %d: got %v, want one answer", i, rec.Msg)
 		}
 	}
-	if got := cap.calls.Load(); got != 1 {
+	if got := captured.calls.Load(); got != 1 {
 		t.Errorf("upstream was called %d times, want 1", got)
 	}
 }
@@ -257,7 +256,7 @@ func TestServeDNSUsesCache(t *testing.T) {
 // Two clients in the same server block routed to different profiles must not
 // see each other's answers.
 func TestServeDNSCacheSeparatesProfiles(t *testing.T) {
-	c, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.cache = newMsgCache(100, c)
 	n.clientProfiles = []clientProfile{
@@ -269,8 +268,8 @@ func TestServeDNSCacheSeparatesProfiles(t *testing.T) {
 	if _, err := n.ServeDNS(context.Background(), rec, query("example.org.", dns.TypeA)); err != nil {
 		t.Fatal(err)
 	}
-	if cap.path != "/other1" {
-		t.Fatalf("path = %q, want /other1", cap.path)
+	if captured.path != "/other1" {
+		t.Fatalf("path = %q, want /other1", captured.path)
 	}
 
 	// Same question, different profile: must go upstream again.
@@ -279,10 +278,10 @@ func TestServeDNSCacheSeparatesProfiles(t *testing.T) {
 	if _, err := n.ServeDNS(context.Background(), rec, query("example.org.", dns.TypeA)); err != nil {
 		t.Fatal(err)
 	}
-	if cap.path != "/abc123" {
-		t.Errorf("path = %q, want /abc123", cap.path)
+	if captured.path != "/abc123" {
+		t.Errorf("path = %q, want /abc123", captured.path)
 	}
-	if got := cap.calls.Load(); got != 2 {
+	if got := captured.calls.Load(); got != 2 {
 		t.Errorf("upstream was called %d times, want 2", got)
 	}
 }
@@ -312,7 +311,7 @@ func TestStoreEviction(t *testing.T) {
 	s := newStore(shards * 4) // 4 entries per shard
 
 	// All these keys land in shard 0.
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		s.Add(uint64(i)*shards, &cacheEntry{})
 	}
 	if got := s.Len(); got > 4 {

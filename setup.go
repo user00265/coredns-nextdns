@@ -17,6 +17,34 @@ import (
 	"github.com/coredns/coredns/plugin/pkg/parse"
 )
 
+type parsedConfig struct {
+	n         *NextDNS
+	endpoints []string
+	bootstrap []string
+
+	doh dohOptions
+
+	cacheOn    bool
+	cacheTTLOn bool
+	cacheCap   int
+	cacheMin   time.Duration
+	cacheMax   time.Duration
+
+	// Tuning is collected as pointers so that it can be applied after the
+	// whole block is read, and the options may appear in any order.
+	discoveryTTL     *time.Duration
+	discoveryRetry   *time.Duration
+	discoveryTimeout *time.Duration
+	discoveryWait    *time.Duration
+	discoveryMax     *int
+
+	reloadOn bool
+}
+
+// profileRe is deliberately permissive: NextDNS profile IDs are short
+// alphanumeric strings, and the value is interpolated into a URL path.
+var profileRe = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
+
 func init() { plugin.Register(pluginName, setup) }
 
 func setup(c *caddy.Controller) error {
@@ -88,10 +116,6 @@ func metricLabelsFor(cfg *dnsserver.Config) metricLabels {
 	return l
 }
 
-// profileRe is deliberately permissive: NextDNS profile IDs are short
-// alphanumeric strings, and the value is interpolated into a URL path.
-var profileRe = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
-
 // validDeviceModel keeps an operator-supplied model from being something an
 // HTTP header cannot carry. It is deliberately looser than a device name —
 // NextDNS documents models like "iPhone 12 Pro", and the MAC-derived form
@@ -100,7 +124,7 @@ func validDeviceModel(m string) error {
 	if m == "" || len(m) > maxNameLen {
 		return fmt.Errorf("device_model %q must be 1 to %d characters", m, maxNameLen)
 	}
-	for i := 0; i < len(m); i++ {
+	for i := range len(m) {
 		if m[i] < 0x20 || m[i] > 0x7e {
 			return fmt.Errorf("device_model %q must be printable ASCII", m)
 		}
@@ -125,29 +149,14 @@ func validRoute(p string) error {
 }
 
 func parseNextDNS(c *caddy.Controller) (*NextDNS, error) {
-	var (
-		n         = New()
-		seen      bool
-		endpoints []string
-		bootstrap []string
+	cfg := &parsedConfig{
+		n:        New(),
+		doh:      dohOptions{timeout: defaultTimeout},
+		cacheMin: defaultCacheMinTTL,
+		cacheMax: defaultCacheMaxTTL,
+	}
 
-		doh = dohOptions{timeout: defaultTimeout}
-
-		cacheOn    bool
-		cacheTTLOn bool
-		cacheCap   int
-		cacheMin   = defaultCacheMinTTL
-		cacheMax   = defaultCacheMaxTTL
-
-		// Tuning is collected as pointers so that it can be applied after the
-		// whole block is read, and the options may appear in any order.
-		discoveryTTL, discoveryRetry, discoveryTimeout *time.Duration
-		discoveryWait                                  *time.Duration
-		discoveryMax                                   *int
-
-		reloadOn bool
-	)
-
+	var seen bool
 	for c.Next() {
 		if seen {
 			return nil, errors.New("this plugin can only be used once per server block")
@@ -162,267 +171,306 @@ func parseNextDNS(c *caddy.Controller) (*NextDNS, error) {
 			if err := validProfile(args[0]); err != nil {
 				return nil, err
 			}
-			n.profile = args[0]
+			cfg.n.profile = args[0]
 		}
 
 		for c.NextBlock() {
-			switch c.Val() {
-			case "profile":
-				if !c.NextArg() {
-					return nil, c.ArgErr()
-				}
-				if err := validProfile(c.Val()); err != nil {
-					return nil, err
-				}
-				n.profile = c.Val()
-
-			case "view_profile":
-				args := c.RemainingArgs()
-				if len(args) != 2 {
-					return nil, c.Errf("view_profile needs a view name and a profile ID")
-				}
-				if err := validRoute(args[1]); err != nil {
-					return nil, err
-				}
-				n.viewProfiles[args[0]] = args[1]
-
-			case "client_profile":
-				args := c.RemainingArgs()
-				if len(args) != 2 {
-					return nil, c.Errf("client_profile needs a CIDR and a profile ID")
-				}
-				prefix, err := parsePrefix(args[0])
-				if err != nil {
-					return nil, err
-				}
-				if err := validRoute(args[1]); err != nil {
-					return nil, err
-				}
-				n.clientProfiles = append(n.clientProfiles, clientProfile{prefix: prefix, profile: args[1]})
-
-			case "endpoint":
-				args := c.RemainingArgs()
-				if len(args) == 0 {
-					return nil, c.ArgErr()
-				}
-				endpoints = append(endpoints, args...)
-
-			case "bootstrap":
-				args := c.RemainingArgs()
-				if len(args) == 0 {
-					return nil, c.ArgErr()
-				}
-				bootstrap = append(bootstrap, args...)
-
-			case "tls_servername":
-				if !c.NextArg() {
-					return nil, c.ArgErr()
-				}
-				doh.tlsServerName = c.Val()
-
-			case "timeout":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				doh.timeout = d
-
-			case "max_idle_conns":
-				v, err := parsePositiveInt(c)
-				if err != nil {
-					return nil, err
-				}
-				doh.maxIdleConns = v
-
-			case "max_concurrent":
-				v, err := parsePositiveInt(c)
-				if err != nil {
-					return nil, err
-				}
-				n.maxConcurrent = int64(v)
-
-			case "cache":
-				cacheOn = true
-				if args := c.RemainingArgs(); len(args) == 1 {
-					v, err := strconv.Atoi(args[0])
-					if err != nil || v <= 0 {
-						return nil, c.Errf("cache capacity must be a positive number, got %q", args[0])
-					}
-					cacheCap = v
-				} else if len(args) > 1 {
-					return nil, c.ArgErr()
-				}
-
-			case "cache_ttl":
-				args := c.RemainingArgs()
-				if len(args) != 2 {
-					return nil, c.Errf("cache_ttl needs a minimum and a maximum duration")
-				}
-				lo, err := time.ParseDuration(args[0])
-				if err != nil {
-					return nil, c.Errf("invalid cache_ttl minimum %q: %v", args[0], err)
-				}
-				hi, err := time.ParseDuration(args[1])
-				if err != nil {
-					return nil, c.Errf("invalid cache_ttl maximum %q: %v", args[1], err)
-				}
-				if lo < 0 || hi < lo {
-					return nil, c.Errf("cache_ttl needs 0 <= minimum <= maximum")
-				}
-				cacheMin, cacheMax, cacheTTLOn = lo, hi, true
-
-			case "device_id":
-				if !c.NextArg() {
-					return nil, c.ArgErr()
-				}
-				mode, err := parseIDMode(c.Val())
-				if err != nil {
-					return nil, err
-				}
-				n.devices.mode = mode
-
-			case "device_model":
-				// Read the whole line rather than one argument: a model like
-				// "iPhone 12 Pro" needs quoting, and taking just the first word
-				// would leave the rest to be reported as unknown properties.
-				args := c.RemainingArgs()
-				if len(args) != 1 {
-					return nil, c.Errf("device_model takes one value; quote it if it contains spaces")
-				}
-				if err := validDeviceModel(args[0]); err != nil {
-					return nil, err
-				}
-				n.devices.model = args[0]
-
-			case "device_ip":
-				args := c.RemainingArgs()
-				switch len(args) {
-				case 0:
-					n.devices.sendIP = true
-				case 1:
-					v, err := strconv.ParseBool(args[0])
-					if err != nil {
-						return nil, c.Errf("device_ip takes true or false, got %q", args[0])
-					}
-					n.devices.sendIP = v
-				default:
-					return nil, c.ArgErr()
-				}
-
-			case "device_name":
-				args := c.RemainingArgs()
-				if len(args) != 2 {
-					return nil, c.Errf("device_name needs an IP address and a name")
-				}
-				addr, ok := clientAddr(args[0])
-				if !ok {
-					return nil, c.Errf("invalid device_name address %q", args[0])
-				}
-				n.devices.static[addr] = args[1]
-
-			case "device_names":
-				args := c.RemainingArgs()
-				if len(args) != 2 {
-					return nil, c.Errf("device_names needs a format (hosts, dnsmasq or dhcpd) and a path")
-				}
-				f, err := newDeviceFile(args[0], args[1])
-				if err != nil {
-					return nil, err
-				}
-				n.devices.files = append(n.devices.files, f)
-
-			case "discovery":
-				args := c.RemainingArgs()
-				if len(args) == 0 {
-					return nil, c.Errf("discovery needs %q or one or more resolver addresses", "internal")
-				}
-				d := newDiscoverer()
-				if len(args) == 1 && args[0] == "internal" {
-					d.resolve = internalResolver()
-				} else {
-					addrs := make([]string, 0, len(args))
-					for _, a := range args {
-						hp, err := parse.HostPort(a, "53")
-						if err != nil {
-							return nil, c.Errf("invalid discovery resolver %q: %v", a, err)
-						}
-						addrs = append(addrs, hp)
-					}
-					d.resolve = externalResolver(addrs)
-				}
-				n.devices.discovery = d
-
-			case "discovery_ttl":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				if d <= 0 {
-					return nil, c.Errf("discovery_ttl must be a positive duration")
-				}
-				discoveryTTL = &d
-
-			case "discovery_retry":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				if d <= 0 {
-					return nil, c.Errf("discovery_retry must be a positive duration")
-				}
-				discoveryRetry = &d
-
-			case "discovery_wait":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				if d < 0 {
-					return nil, c.Errf("discovery_wait cannot be negative")
-				}
-				discoveryWait = &d
-
-			case "discovery_timeout":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				if d <= 0 {
-					return nil, c.Errf("discovery_timeout must be a positive duration")
-				}
-				discoveryTimeout = &d
-
-			case "discovery_max":
-				v, err := parsePositiveInt(c)
-				if err != nil {
-					return nil, err
-				}
-				discoveryMax = &v
-
-			case "arp":
-				n.devices.useARP = true
-				if args := c.RemainingArgs(); len(args) == 1 {
-					n.devices.arpPath = args[0]
-				} else if len(args) > 1 {
-					return nil, c.ArgErr()
-				}
-
-			case "reload":
-				d, err := parseDuration(c)
-				if err != nil {
-					return nil, err
-				}
-				if d <= 0 {
-					return nil, c.Errf("reload must be a positive duration")
-				}
-				n.devices.reload, reloadOn = d, true
-
-			default:
-				return nil, c.Errf("unknown property %q", c.Val())
+			if err := parseDirective(c, cfg); err != nil {
+				return nil, err
 			}
 		}
 	}
 
+	return finalizeConfig(cfg)
+}
+
+func parseDirective(c *caddy.Controller, cfg *parsedConfig) error {
+	switch c.Val() {
+	case "profile", "view_profile", "client_profile":
+		return parseRoutingDirective(c, cfg)
+	case "endpoint", "bootstrap", "tls_servername", "timeout", "max_idle_conns", "max_concurrent", "cache", "cache_ttl":
+		return parseTransportDirective(c, cfg)
+	case "device_id", "device_model", "device_ip", "device_name", "device_names", "arp", "reload":
+		return parseDeviceDirective(c, cfg)
+	case "discovery", "discovery_ttl", "discovery_retry", "discovery_wait", "discovery_timeout", "discovery_max":
+		return parseDiscoveryDirective(c, cfg)
+	default:
+		return c.Errf("unknown property %q", c.Val())
+	}
+}
+
+func parseRoutingDirective(c *caddy.Controller, cfg *parsedConfig) error {
+	switch c.Val() {
+	case "profile":
+		if !c.NextArg() {
+			return c.ArgErr()
+		}
+		if err := validProfile(c.Val()); err != nil {
+			return err
+		}
+		cfg.n.profile = c.Val()
+
+	case "view_profile":
+		args := c.RemainingArgs()
+		if len(args) != 2 {
+			return c.Errf("view_profile needs a view name and a profile ID")
+		}
+		if err := validRoute(args[1]); err != nil {
+			return err
+		}
+		cfg.n.viewProfiles[args[0]] = args[1]
+
+	case "client_profile":
+		args := c.RemainingArgs()
+		if len(args) != 2 {
+			return c.Errf("client_profile needs a CIDR and a profile ID")
+		}
+		prefix, err := parsePrefix(args[0])
+		if err != nil {
+			return err
+		}
+		if routeErr := validRoute(args[1]); routeErr != nil {
+			return routeErr
+		}
+		cfg.n.clientProfiles = append(cfg.n.clientProfiles, clientProfile{prefix: prefix, profile: args[1]})
+	}
+	return nil
+}
+
+func parseTransportDirective(c *caddy.Controller, cfg *parsedConfig) error {
+	switch c.Val() {
+	case "endpoint":
+		args := c.RemainingArgs()
+		if len(args) == 0 {
+			return c.ArgErr()
+		}
+		cfg.endpoints = append(cfg.endpoints, args...)
+
+	case "bootstrap":
+		args := c.RemainingArgs()
+		if len(args) == 0 {
+			return c.ArgErr()
+		}
+		cfg.bootstrap = append(cfg.bootstrap, args...)
+
+	case "tls_servername":
+		if !c.NextArg() {
+			return c.ArgErr()
+		}
+		cfg.doh.tlsServerName = c.Val()
+
+	case "timeout":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		cfg.doh.timeout = d
+
+	case "max_idle_conns":
+		v, err := parsePositiveInt(c)
+		if err != nil {
+			return err
+		}
+		cfg.doh.maxIdleConns = v
+
+	case "max_concurrent":
+		v, err := parsePositiveInt(c)
+		if err != nil {
+			return err
+		}
+		cfg.n.maxConcurrent = int64(v)
+
+	case "cache":
+		cfg.cacheOn = true
+		if args := c.RemainingArgs(); len(args) == 1 {
+			v, err := strconv.Atoi(args[0])
+			if err != nil || v <= 0 {
+				return c.Errf("cache capacity must be a positive number, got %q", args[0])
+			}
+			cfg.cacheCap = v
+		} else if len(args) > 1 {
+			return c.ArgErr()
+		}
+
+	case "cache_ttl":
+		args := c.RemainingArgs()
+		if len(args) != 2 {
+			return c.Errf("cache_ttl needs a minimum and a maximum duration")
+		}
+		lo, err := time.ParseDuration(args[0])
+		if err != nil {
+			return c.Errf("invalid cache_ttl minimum %q: %v", args[0], err)
+		}
+		hi, err := time.ParseDuration(args[1])
+		if err != nil {
+			return c.Errf("invalid cache_ttl maximum %q: %v", args[1], err)
+		}
+		if lo < 0 || hi < lo {
+			return c.Errf("cache_ttl needs 0 <= minimum <= maximum")
+		}
+		cfg.cacheMin, cfg.cacheMax, cfg.cacheTTLOn = lo, hi, true
+	}
+	return nil
+}
+
+func parseDeviceDirective(c *caddy.Controller, cfg *parsedConfig) error {
+	switch c.Val() {
+	case "device_id":
+		if !c.NextArg() {
+			return c.ArgErr()
+		}
+		mode, err := parseIDMode(c.Val())
+		if err != nil {
+			return err
+		}
+		cfg.n.devices.mode = mode
+
+	case "device_model":
+		// Read the whole line rather than one argument: a model like
+		// "iPhone 12 Pro" needs quoting, and taking just the first word
+		// would leave the rest to be reported as unknown properties.
+		args := c.RemainingArgs()
+		if len(args) != 1 {
+			return c.Errf("device_model takes one value; quote it if it contains spaces")
+		}
+		if err := validDeviceModel(args[0]); err != nil {
+			return err
+		}
+		cfg.n.devices.model = args[0]
+
+	case "device_ip":
+		args := c.RemainingArgs()
+		switch len(args) {
+		case 0:
+			cfg.n.devices.sendIP = true
+		case 1:
+			v, err := strconv.ParseBool(args[0])
+			if err != nil {
+				return c.Errf("device_ip takes true or false, got %q", args[0])
+			}
+			cfg.n.devices.sendIP = v
+		default:
+			return c.ArgErr()
+		}
+
+	case "device_name":
+		args := c.RemainingArgs()
+		if len(args) != 2 {
+			return c.Errf("device_name needs an IP address and a name")
+		}
+		addr, ok := clientAddr(args[0])
+		if !ok {
+			return c.Errf("invalid device_name address %q", args[0])
+		}
+		cfg.n.devices.static[addr] = args[1]
+
+	case "device_names":
+		args := c.RemainingArgs()
+		if len(args) != 2 {
+			return c.Errf("device_names needs a format (hosts, dnsmasq or dhcpd) and a path")
+		}
+		f, err := newDeviceFile(args[0], args[1])
+		if err != nil {
+			return err
+		}
+		cfg.n.devices.files = append(cfg.n.devices.files, f)
+
+	case "arp":
+		cfg.n.devices.useARP = true
+		if args := c.RemainingArgs(); len(args) == 1 {
+			cfg.n.devices.arpPath = args[0]
+		} else if len(args) > 1 {
+			return c.ArgErr()
+		}
+
+	case "reload":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		if d <= 0 {
+			return c.Errf("reload must be a positive duration")
+		}
+		cfg.n.devices.reload, cfg.reloadOn = d, true
+	}
+	return nil
+}
+
+func parseDiscoveryDirective(c *caddy.Controller, cfg *parsedConfig) error {
+	switch c.Val() {
+	case "discovery":
+		args := c.RemainingArgs()
+		if len(args) == 0 {
+			return c.Errf("discovery needs %q or one or more resolver addresses", "internal")
+		}
+		d := newDiscoverer()
+		if len(args) == 1 && args[0] == "internal" {
+			d.resolve = internalResolver()
+		} else {
+			addrs := make([]string, 0, len(args))
+			for _, a := range args {
+				hp, err := parse.HostPort(a, "53")
+				if err != nil {
+					return c.Errf("invalid discovery resolver %q: %v", a, err)
+				}
+				addrs = append(addrs, hp)
+			}
+			d.resolve = externalResolver(addrs)
+		}
+		cfg.n.devices.discovery = d
+
+	case "discovery_ttl":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		if d <= 0 {
+			return c.Errf("discovery_ttl must be a positive duration")
+		}
+		cfg.discoveryTTL = &d
+
+	case "discovery_retry":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		if d <= 0 {
+			return c.Errf("discovery_retry must be a positive duration")
+		}
+		cfg.discoveryRetry = &d
+
+	case "discovery_wait":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		if d < 0 {
+			return c.Errf("discovery_wait cannot be negative")
+		}
+		cfg.discoveryWait = &d
+
+	case "discovery_timeout":
+		d, err := parseDuration(c)
+		if err != nil {
+			return err
+		}
+		if d <= 0 {
+			return c.Errf("discovery_timeout must be a positive duration")
+		}
+		cfg.discoveryTimeout = &d
+
+	case "discovery_max":
+		v, err := parsePositiveInt(c)
+		if err != nil {
+			return err
+		}
+		cfg.discoveryMax = &v
+	}
+	return nil
+}
+
+func finalizeConfig(cfg *parsedConfig) (*NextDNS, error) {
+	n := cfg.n
 	if n.profile == "" {
 		return nil, errors.New("a profile ID is required")
 	}
@@ -430,38 +478,38 @@ func parseNextDNS(c *caddy.Controller) (*NextDNS, error) {
 	// Options that only tune a feature are an error without it, the same way the
 	// discovery_* options are below. Accepting them silently hides a typo behind
 	// a server that starts and then does not do what the Corefile says.
-	if cacheTTLOn && !cacheOn {
+	if cfg.cacheTTLOn && !cfg.cacheOn {
 		return nil, errors.New("cache_ttl needs cache to be enabled")
 	}
-	if reloadOn && len(n.devices.files) == 0 && !n.devices.useARP {
+	if cfg.reloadOn && len(n.devices.files) == 0 && !n.devices.useARP {
 		return nil, errors.New("reload has nothing to re-read: it needs device_names or arp")
 	}
 
 	if d := n.devices.discovery; d != nil {
-		if discoveryTTL != nil {
-			d.ttl = *discoveryTTL
+		if cfg.discoveryTTL != nil {
+			d.ttl = *cfg.discoveryTTL
 		}
-		if discoveryRetry != nil {
-			d.retry = *discoveryRetry
+		if cfg.discoveryRetry != nil {
+			d.retry = *cfg.discoveryRetry
 		}
-		if discoveryTimeout != nil {
-			d.timeout = *discoveryTimeout
+		if cfg.discoveryTimeout != nil {
+			d.timeout = *cfg.discoveryTimeout
 		}
-		if discoveryWait != nil {
-			d.wait = *discoveryWait
+		if cfg.discoveryWait != nil {
+			d.wait = *cfg.discoveryWait
 		}
-		if discoveryMax != nil {
-			d.max = *discoveryMax
+		if cfg.discoveryMax != nil {
+			d.max = *cfg.discoveryMax
 		}
-	} else if discoveryTTL != nil || discoveryRetry != nil || discoveryTimeout != nil ||
-		discoveryWait != nil || discoveryMax != nil {
+	} else if cfg.discoveryTTL != nil || cfg.discoveryRetry != nil || cfg.discoveryTimeout != nil ||
+		cfg.discoveryWait != nil || cfg.discoveryMax != nil {
 		return nil, errors.New("the discovery_* options need discovery to be enabled")
 	}
 
 	// A bare "bootstrap" applies to every endpoint that did not bring its own.
-	doh.endpoints = applyBootstrap(endpoints, bootstrap)
+	cfg.doh.endpoints = applyBootstrap(cfg.endpoints, cfg.bootstrap)
 
-	client, err := newDOHClient(doh)
+	client, err := newDOHClient(cfg.doh)
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +517,9 @@ func parseNextDNS(c *caddy.Controller) (*NextDNS, error) {
 
 	// One tls.Config is shared by the whole transport, so a server name pinned
 	// here is the name every endpoint's certificate is checked against.
-	if doh.tlsServerName != "" && len(client.endpoints) > 1 {
+	if cfg.doh.tlsServerName != "" && len(client.endpoints) > 1 {
 		log.Warningf("tls_servername %q applies to all %d endpoints, so every endpoint certificate is verified "+
-			"against that one name.", doh.tlsServerName, len(client.endpoints))
+			"against that one name.", cfg.doh.tlsServerName, len(client.endpoints))
 	}
 
 	// An endpoint named by hostname with nothing to bootstrap from has to be
@@ -486,9 +534,9 @@ func parseNextDNS(c *caddy.Controller) (*NextDNS, error) {
 		}
 	}
 
-	if cacheOn {
-		n.cache = newMsgCache(cacheCap, client)
-		n.cache.minTTL, n.cache.maxTTL = cacheMin, cacheMax
+	if cfg.cacheOn {
+		n.cache = newMsgCache(cfg.cacheCap, client)
+		n.cache.minTTL, n.cache.maxTTL = cfg.cacheMin, cfg.cacheMax
 	}
 
 	// Longest prefix wins, so that a /32 override beats the /24 it sits in.

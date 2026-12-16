@@ -11,20 +11,93 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coredns/coredns/request"
-
 	"github.com/cespare/xxhash/v2"
+	"github.com/coredns/coredns/request"
 )
 
-// ClientInfo is the device identity NextDNS attaches to a query. It is sent as
-// the X-Device-* request headers documented at
-// https://help.nextdns.io/t/x2h76ay/device-information-log-enrichment
-type ClientInfo struct {
-	ID    string // stable, per-profile, non-reversible device identifier
-	IP    string // device LAN IP
-	Name  string // device name, e.g. Bobs-iPhone
-	Model string // device model, e.g. mac:3c:22:fb
-}
+type (
+	// ClientInfo is the device identity NextDNS attaches to a query. It is sent as
+	// the X-Device-* request headers documented at
+	// https://help.nextdns.io/t/x2h76ay/device-information-log-enrichment
+	ClientInfo struct {
+		ID    string // stable, per-profile, non-reversible device identifier
+		IP    string // device LAN IP
+		Name  string // device name, e.g. Bobs-iPhone
+		Model string // device model, e.g. mac:3c:22:fb
+	}
+
+	// idMode selects what a device ID is derived from.
+	idMode int
+
+	// deviceInfo is what has been learned about one device.
+	deviceInfo struct {
+		name string
+		mac  net.HardwareAddr
+	}
+
+	// deviceDB resolves a client IP to a device identity. Static entries come from
+	// the Corefile; learned entries come from DHCP lease files, hosts files and the
+	// kernel ARP table, all refreshed in the background.
+	deviceDB struct {
+		mode    idMode
+		model   string
+		sendIP  bool
+		reload  time.Duration
+		arpPath string
+		useARP  bool
+
+		// arpLastErr mirrors deviceFile.lastErr for the ARP table.
+		arpLastErr string
+
+		// maxBindings caps the remembered address-to-MAC map; a field rather than a
+		// constant so tests can drive the eviction path.
+		maxBindings int
+
+		static    map[netip.Addr]string
+		files     []*deviceFile
+		discovery *discoverer
+
+		// labels identify this instance in the gauges it writes; see metricLabels.
+		labels metricLabels
+
+		mu      sync.RWMutex
+		learned map[netip.Addr]deviceInfo
+		// bindings remembers the MAC last seen for an address, and unlike learned it
+		// survives a refresh. The ARP table is a cache: Linux drops entries for a
+		// device that has been quiet for a minute or so. Without this, a device's ID
+		// would flip between MAC derived and IP derived as its ARP entry came and
+		// went, splitting it into two devices in the NextDNS logs.
+		bindings map[netip.Addr]net.HardwareAddr
+
+		done chan struct{}
+		once sync.Once
+	}
+)
+
+const (
+	// idAuto uses the MAC address when one is known for the client, and falls
+	// back to the client IP. MAC is preferred because it survives a DHCP lease
+	// change, which would otherwise split one device into two in the logs.
+	idAuto idMode = iota
+	idIP
+	idMAC
+	idNone
+
+	defaultReload  = 30 * time.Second
+	defaultARPPath = "/proc/net/arp"
+
+	// shutdownGrace bounds how long stop waits for detached device lookups.
+	shutdownGrace = 5 * time.Second
+
+	// maxBindings caps the remembered address-to-MAC map. It is fed from the
+	// ARP table, whose contents an on-link host can churn by cycling source
+	// addresses, and unlike the tables it is derived from it is never rebuilt.
+	maxBindings = 8192
+
+	// maxNameLen bounds the device name; NextDNS truncates long names anyway and an
+	// unbounded header from a hostile DHCP client is not worth forwarding.
+	maxNameLen = 63
+)
 
 // setHeaders adds the non-empty fields to h.
 func (ci ClientInfo) setHeaders(h http.Header) {
@@ -42,19 +115,6 @@ func (ci ClientInfo) setHeaders(h http.Header) {
 	}
 }
 
-// idMode selects what a device ID is derived from.
-type idMode int
-
-const (
-	// idAuto uses the MAC address when one is known for the client, and falls
-	// back to the client IP. MAC is preferred because it survives a DHCP lease
-	// change, which would otherwise split one device into two in the logs.
-	idAuto idMode = iota
-	idIP
-	idMAC
-	idNone
-)
-
 func parseIDMode(s string) (idMode, error) {
 	switch s {
 	case "auto":
@@ -67,50 +127,6 @@ func parseIDMode(s string) (idMode, error) {
 		return idNone, nil
 	}
 	return idAuto, fmt.Errorf("unknown device_id mode %q, expected auto, ip, mac or none", s)
-}
-
-// deviceInfo is what has been learned about one device.
-type deviceInfo struct {
-	name string
-	mac  net.HardwareAddr
-}
-
-// deviceDB resolves a client IP to a device identity. Static entries come from
-// the Corefile; learned entries come from DHCP lease files, hosts files and the
-// kernel ARP table, all refreshed in the background.
-type deviceDB struct {
-	mode    idMode
-	model   string
-	sendIP  bool
-	reload  time.Duration
-	arpPath string
-	useARP  bool
-
-	// arpLastErr mirrors deviceFile.lastErr for the ARP table.
-	arpLastErr string
-
-	// maxBindings caps the remembered address-to-MAC map; a field rather than a
-	// constant so tests can drive the eviction path.
-	maxBindings int
-
-	static    map[netip.Addr]string
-	files     []*deviceFile
-	discovery *discoverer
-
-	// labels identify this instance in the gauges it writes; see metricLabels.
-	labels metricLabels
-
-	mu      sync.RWMutex
-	learned map[netip.Addr]deviceInfo
-	// bindings remembers the MAC last seen for an address, and unlike learned it
-	// survives a refresh. The ARP table is a cache: Linux drops entries for a
-	// device that has been quiet for a minute or so. Without this, a device's ID
-	// would flip between MAC derived and IP derived as its ARP entry came and
-	// went, splitting it into two devices in the NextDNS logs.
-	bindings map[netip.Addr]net.HardwareAddr
-
-	done chan struct{}
-	once sync.Once
 }
 
 func newDeviceDB() *deviceDB {
@@ -126,19 +142,6 @@ func newDeviceDB() *deviceDB {
 		done:        make(chan struct{}),
 	}
 }
-
-const (
-	defaultReload  = 30 * time.Second
-	defaultARPPath = "/proc/net/arp"
-
-	// shutdownGrace bounds how long stop waits for detached device lookups.
-	shutdownGrace = 5 * time.Second
-
-	// maxBindings caps the remembered address-to-MAC map. It is fed from the
-	// ARP table, whose contents an on-link host can churn by cycling source
-	// addresses, and unlike the tables it is derived from it is never rebuilt.
-	maxBindings = 8192
-)
 
 // clientAddr normalises the address a query came from into a form that can be
 // compared and stored: v4-mapped addresses unwrapped, and the interface zone
@@ -180,7 +183,7 @@ func (d *deviceDB) lookup(ctx context.Context, state *request.Request, profile s
 	d.mu.RUnlock()
 
 	// A name configured in the Corefile always wins over a discovered one.
-	if name, ok := d.static[addr]; ok {
+	if name, found := d.static[addr]; found {
 		info.name = name
 	}
 	// Reverse DNS is the last resort: it costs a query, so it is only asked when
@@ -256,10 +259,6 @@ func shortID(profile string, key []byte) string {
 	}
 	return string(buf)
 }
-
-// maxNameLen bounds the device name; NextDNS truncates long names anyway and an
-// unbounded header from a hostile DHCP client is not worth forwarding.
-const maxNameLen = 63
 
 // normalizeName reduces a discovered hostname to the character set NextDNS
 // accepts (a-z, A-Z, 0-9 and -). This doubles as sanitising: the name ends up

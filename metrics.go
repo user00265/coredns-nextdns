@@ -2,18 +2,28 @@ package nextdns
 
 import (
 	"github.com/coredns/coredns/plugin"
-
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// instanceLabels identify the plugin instance a gauge value came from. The
-// counters take their server label from the request context, but these gauges
-// are written off the request path — from a refresh ticker, from a detached
-// lookup — where there is no context to take it from.
-var instanceLabels = []string{"server", "zone", "view"}
+// metricLabels is one instance's values for instanceLabels, captured at startup.
+//
+// Without them the gauges would be a single unlabelled series per process, so
+// every server block — and every instance still alive across a reload — would
+// write over the others' values.
+type metricLabels struct {
+	servers []string // one per listen address; each carries the same value
+	zone    string
+	view    string
+}
 
 var (
+	// instanceLabels identify the plugin instance a gauge value came from. The
+	// counters take their server label from the request context, but these gauges
+	// are written off the request path — from a refresh ticker, from a detached
+	// lookup — where there is no context to take it from.
+	instanceLabels = []string{"server", "zone", "view"}
+
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: plugin.Namespace,
 		Subsystem: pluginName,
@@ -120,17 +130,6 @@ var (
 		Help:      "Number of devices discovered from the configured device sources.",
 	}, instanceLabels)
 )
-
-// metricLabels is one instance's values for instanceLabels, captured at startup.
-//
-// Without them the gauges would be a single unlabelled series per process, so
-// every server block — and every instance still alive across a reload — would
-// write over the others' values.
-type metricLabels struct {
-	servers []string // one per listen address; each carries the same value
-	zone    string
-	view    string
-}
 
 // set writes v to g under these labels. It is a no-op before startup has
 // captured them, which is what happens in unit tests that never wire an

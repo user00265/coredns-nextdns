@@ -1,0 +1,127 @@
+version: '2'
+
+run:
+  timeout: 5m
+  allow-serial-runners: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gci
+    - gofumpt
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/user00265/coredns-nextdns)
+      custom-order: true
+    gofumpt:
+      module-path: github.com/user00265/coredns-nextdns
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - decorder
+    - errcheck
+    - errname
+    - errorlint
+    - exptostd
+    - gocognit
+    - gocritic
+    - govet
+    - grouper
+    - ineffassign
+    - intrange
+    - lll
+    - misspell
+    - nakedret
+    - nilerr
+    - noctx
+    - nolintlint
+    - perfsprint
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - usestdlibvars
+
+  disable:
+    - gocyclo
+
+  settings:
+    decorder:
+      dec-order:
+        - type
+        - const
+        - var
+        - func
+      ignore-underscore-vars: false
+      disable-dec-order-check: false
+      disable-init-func-first-check: false
+      disable-dec-num-check: true
+
+    gocritic:
+      disabled-checks:
+        - paramTypeCombine
+        - unnamedResult
+        - whyNoLint
+      enabled-tags:
+        - diagnostic
+        - opinionated
+        - style
+
+    gocognit:
+      min-complexity: 45
+
+    lll:
+      line-length: 200
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+      settings:
+        shadow:
+          strict: true
+
+    grouper:
+      const-require-single-const: true
+      const-require-grouping: false
+      var-require-single-var: true
+      var-require-grouping: false
+      type-require-single-type: true
+      type-require-grouping: false
+
+    nakedret:
+      max-func-lines: 0
+
+    revive:
+      rules:
+        - name: package-comments
+          disabled: true
+        - name: redundant-import-alias
+
+  exclusions:
+    generated: strict
+    rules:
+      - path: '_test\.go$'
+        linters:
+          - errcheck

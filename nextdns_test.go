@@ -3,6 +3,7 @@ package nextdns
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	stdlog "log"
@@ -23,7 +24,6 @@ import (
 	"github.com/coredns/coredns/plugin/pkg/dnstest"
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/coredns/coredns/request"
-
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -39,12 +39,12 @@ type capture struct {
 // and answers every query with answer.
 func fakeNextDNS(t *testing.T, answer string) (*dohClient, *capture) {
 	t.Helper()
-	cap := &capture{}
+	captured := &capture{}
 
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cap.calls.Add(1)
-		cap.path = r.URL.Path
-		cap.headers = r.Header.Clone()
+		captured.calls.Add(1)
+		captured.path = r.URL.Path
+		captured.headers = r.Header.Clone()
 
 		body, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
@@ -75,7 +75,7 @@ func fakeNextDNS(t *testing.T, answer string) (*dohClient, *capture) {
 		t.Fatal(err)
 	}
 	c.hc = ts.Client()
-	return c, cap
+	return c, captured
 }
 
 func newTestPlugin(t *testing.T, c *dohClient, profile string) *NextDNS {
@@ -94,7 +94,7 @@ func query(name string, qtype uint16) *dns.Msg {
 }
 
 func TestServeDNS(t *testing.T) {
-	c, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.devices.static[mustAddr("10.240.0.1")] = "Test-Device"
 
@@ -111,19 +111,19 @@ func TestServeDNS(t *testing.T) {
 	}
 
 	// The profile is the URL path, which is how NextDNS attributes the query.
-	if cap.path != "/abc123" {
-		t.Errorf("path = %q, want /abc123", cap.path)
+	if captured.path != "/abc123" {
+		t.Errorf("path = %q, want /abc123", captured.path)
 	}
-	if got := cap.headers.Get("X-Device-Name"); got != "Test-Device" {
+	if got := captured.headers.Get("X-Device-Name"); got != "Test-Device" {
 		t.Errorf("X-Device-Name = %q, want Test-Device", got)
 	}
-	if got := cap.headers.Get("X-Device-Ip"); got != "10.240.0.1" {
+	if got := captured.headers.Get("X-Device-Ip"); got != "10.240.0.1" {
 		t.Errorf("X-Device-Ip = %q, want 10.240.0.1", got)
 	}
-	if got := cap.headers.Get("X-Device-Id"); got != shortID("abc123", mustAddr("10.240.0.1").AsSlice()) {
+	if got := captured.headers.Get("X-Device-Id"); got != shortID("abc123", mustAddr("10.240.0.1").AsSlice()) {
 		t.Errorf("X-Device-Id = %q, want the derived short ID", got)
 	}
-	if got := cap.headers.Get("Content-Type"); got != dnsMessageMIME {
+	if got := captured.headers.Get("Content-Type"); got != dnsMessageMIME {
 		t.Errorf("Content-Type = %q, want %q", got, dnsMessageMIME)
 	}
 }
@@ -173,7 +173,7 @@ func TestExchangeFailsOverToNextEndpoint(t *testing.T) {
 	}))
 	defer dead.Close()
 
-	good, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	good, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	// Reuse the working client's transport but put the dead endpoint first.
 	ep, err := parseEndpoint(dead.URL)
 	if err != nil {
@@ -189,8 +189,8 @@ func TestExchangeFailsOverToNextEndpoint(t *testing.T) {
 	if len(m.Answer) != 1 {
 		t.Errorf("got %v, want the healthy endpoint's answer", m)
 	}
-	if cap.calls.Load() != 1 {
-		t.Errorf("healthy endpoint got %d calls, want 1", cap.calls.Load())
+	if captured.calls.Load() != 1 {
+		t.Errorf("healthy endpoint got %d calls, want 1", captured.calls.Load())
 	}
 }
 
@@ -230,7 +230,7 @@ func TestProfileSelection(t *testing.T) {
 }
 
 func TestPassthroughProfile(t *testing.T) {
-	c, cap := fakeNextDNS(t, "")
+	c, captured := fakeNextDNS(t, "")
 	n := newTestPlugin(t, c, "default1")
 	n.viewProfiles["internal"] = passthrough
 
@@ -252,7 +252,7 @@ func TestPassthroughProfile(t *testing.T) {
 	if !called {
 		t.Error("query was not handed to the next plugin")
 	}
-	if cap.calls.Load() != 0 {
+	if captured.calls.Load() != 0 {
 		t.Error("query reached NextDNS despite the passthrough profile")
 	}
 }
@@ -330,7 +330,7 @@ func TestMaxConcurrent(t *testing.T) {
 
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
 	rcode, err := n.ServeDNS(context.Background(), rec, query("second.example.", dns.TypeA))
-	if err != ErrMaxConcurrent {
+	if !errors.Is(err, ErrMaxConcurrent) {
 		t.Fatalf("err = %v, want ErrMaxConcurrent", err)
 	}
 	if rcode != dns.RcodeRefused {
@@ -345,15 +345,16 @@ func atomicLoad(n *NextDNS) int64 { return atomic.LoadInt64(&n.concurrent) }
 // that fallback queries this server for the endpoint's own name.
 func TestBootstrapDialDoesNotFallBack(t *testing.T) {
 	// A real listener the plain fallback dial would happily have connected to.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 	go func() {
 		for {
-			conn, err := ln.Accept()
-			if err != nil {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
 				return
 			}
 			conn.Close()
@@ -371,10 +372,10 @@ func TestBootstrapDialDoesNotFallBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := c.dial(context.Background(), "tcp", "localhost:"+port); err == nil {
+	if _, dialErr := c.dial(context.Background(), "tcp", "localhost:"+port); dialErr == nil {
 		t.Fatal("dial succeeded; it fell back to the system resolver instead of failing")
-	} else if !strings.Contains(err.Error(), "refusing to fall back") {
-		t.Errorf("err = %v, want it to name the refused fallback", err)
+	} else if !strings.Contains(dialErr.Error(), "refusing to fall back") {
+		t.Errorf("err = %v, want it to name the refused fallback", dialErr)
 	}
 
 	// A host that declared nothing still gets a plain dial — that is all we have.
@@ -430,15 +431,16 @@ func TestWellKnownBootstrapIsFilledIn(t *testing.T) {
 // Two endpoints may share a hostname; the transport only tells dial the host,
 // so it has to consider every endpoint that could have produced the request.
 func TestBootstrapUnionAcrossSharedHost(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 	go func() {
 		for {
-			conn, err := ln.Accept()
-			if err != nil {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
 				return
 			}
 			conn.Close()
@@ -535,14 +537,14 @@ func TestParseEndpointErrors(t *testing.T) {
 }
 
 func TestUserAgent(t *testing.T) {
-	c, cap := fakeNextDNS(t, "")
+	c, captured := fakeNextDNS(t, "")
 	if _, err := c.exchange(context.Background(), "abc123", query("example.org.", dns.TypeA), ClientInfo{}); err != nil {
 		t.Fatal(err)
 	}
-	if ua := cap.headers.Get("User-Agent"); !strings.HasPrefix(ua, "coredns-nextdns/") {
+	if ua := captured.headers.Get("User-Agent"); !strings.HasPrefix(ua, "coredns-nextdns/") {
 		t.Errorf("User-Agent = %q", ua)
 	}
-	if cap.headers.Get("X-Conf-Last-Modified") != "true" {
+	if captured.headers.Get("X-Conf-Last-Modified") != "true" {
 		t.Error("X-Conf-Last-Modified not requested; profile changes would not invalidate the cache")
 	}
 }
@@ -577,7 +579,7 @@ func TestExchangeDoesNotFollowRedirects(t *testing.T) {
 	c.hc.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true
 
 	ci := ClientInfo{ID: "ABCDE", IP: "10.0.0.1", Name: "laptop"}
-	if _, err := c.exchange(context.Background(), "abc123", query("example.org.", dns.TypeA), ci); err == nil {
+	if _, exchErr := c.exchange(context.Background(), "abc123", query("example.org.", dns.TypeA), ci); exchErr == nil {
 		t.Error("a redirected DoH request should be an error, not a followed hop")
 	}
 	if n := leaked.Load(); n != 0 {
@@ -631,7 +633,7 @@ func TestServeDNSLeavesScrubbingToTheServer(t *testing.T) {
 		}
 		m := new(dns.Msg)
 		m.SetReply(q)
-		for i := 0; i < 40; i++ {
+		for i := range 40 {
 			rr, err := dns.NewRR(fmt.Sprintf("big.example. 300 IN A 10.0.%d.%d", i/256, i%256))
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -656,8 +658,8 @@ func TestServeDNSLeavesScrubbingToTheServer(t *testing.T) {
 
 	// The server hands plugins a ScrubWriter; reproduce that here.
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
-	if _, err := n.ServeDNS(context.Background(), request.NewScrubWriter(q, rec), q); err != nil {
-		t.Fatal(err)
+	if _, serveErr := n.ServeDNS(context.Background(), request.NewScrubWriter(q, rec), q); serveErr != nil {
+		t.Fatal(serveErr)
 	}
 
 	if rec.Msg.Id != 4242 {
@@ -774,7 +776,7 @@ func TestZonedAndMappedClientAddresses(t *testing.T) {
 		}
 	}
 
-	c, cap := fakeNextDNS(t, "")
+	c, _ := fakeNextDNS(t, "")
 	n := newTestPlugin(t, c, "default1")
 	n.clientProfiles = []clientProfile{{prefix: mustPrefix("fe80::/10"), profile: "linklo"}}
 	n.devices.static[mustAddr("fe80::1")] = "Zoned-Device"
@@ -797,7 +799,6 @@ func TestZonedAndMappedClientAddresses(t *testing.T) {
 	if ci.Name != "Zoned-Device" {
 		t.Errorf("device name = %q, want the pinned name to match a zoned client", ci.Name)
 	}
-	_ = cap
 }
 
 func hostOf(hostport string) string {
@@ -842,8 +843,8 @@ func TestMaxConcurrentDoesNotRefuseCacheHits(t *testing.T) {
 
 	// Populate the cache with one name.
 	rec := dnstest.NewRecorder(&test.ResponseWriter{})
-	if _, err := n.ServeDNS(context.Background(), rec, query("cached.example.", dns.TypeA)); err != nil {
-		t.Fatal(err)
+	if _, serveErr := n.ServeDNS(context.Background(), rec, query("cached.example.", dns.TypeA)); serveErr != nil {
+		t.Fatal(serveErr)
 	}
 
 	// Saturate the single slot with a stalled upstream query.
@@ -877,7 +878,7 @@ func withView(ctx context.Context, name string) context.Context {
 // A cached answer sends nothing upstream, so there is no request for a device
 // name to ride on. Holding the query for a cold lookup would be pure latency.
 func TestServeDNSCacheHitDoesNotHoldForDiscovery(t *testing.T) {
-	c, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.cache = newMsgCache(100, c)
 
@@ -915,8 +916,8 @@ func TestServeDNSCacheHitDoesNotHoldForDiscovery(t *testing.T) {
 	if rec.Msg == nil || len(rec.Msg.Answer) != 1 {
 		t.Fatalf("got %v, want the cached answer", rec.Msg)
 	}
-	if cap.calls.Load() != 0 {
-		t.Errorf("upstream called %d times, want 0 — the answer was already cached", cap.calls.Load())
+	if captured.calls.Load() != 0 {
+		t.Errorf("upstream called %d times, want 0 — the answer was already cached", captured.calls.Load())
 	}
 	// The identity is still published for the log, minus the name nobody could
 	// discover.

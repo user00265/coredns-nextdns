@@ -74,11 +74,11 @@ func TestDeviceLookup(t *testing.T) {
 	d := newDeviceDB()
 	d.static[netip.MustParseAddr("10.0.0.1")] = "Static Name"
 	d.learned = map[netip.Addr]deviceInfo{
-		netip.MustParseAddr("10.0.0.1"): {name: "lease-name", mac: mustMAC("3c:22:fb:11:22:33")},
+		netip.MustParseAddr("10.0.0.1"): {name: "lease-name", mac: testMAC()},
 		netip.MustParseAddr("10.0.0.2"): {name: "printer.lan"},
 	}
 
-	ci := lookupIP(d, "10.0.0.1", "abc123")
+	ci := lookupIP(d, "10.0.0.1")
 	if ci.Name != "Static-Name" {
 		t.Errorf("Name = %q, want the Corefile name to win", ci.Name)
 	}
@@ -90,11 +90,11 @@ func TestDeviceLookup(t *testing.T) {
 	}
 	// In auto mode a known MAC is preferred over the IP, so the identity
 	// survives a DHCP lease change.
-	if ci.ID != shortID("abc123", mustMAC("3c:22:fb:11:22:33")) {
+	if ci.ID != shortID("abc123", testMAC()) {
 		t.Errorf("ID = %q, want the MAC derived ID", ci.ID)
 	}
 
-	ci = lookupIP(d, "10.0.0.2", "abc123")
+	ci = lookupIP(d, "10.0.0.2")
 	if ci.Name != "printer" {
 		t.Errorf("Name = %q, want printer", ci.Name)
 	}
@@ -103,19 +103,19 @@ func TestDeviceLookup(t *testing.T) {
 	}
 
 	// Unknown client: still identified by IP, just unnamed.
-	ci = lookupIP(d, "10.0.0.99", "abc123")
+	ci = lookupIP(d, "10.0.0.99")
 	if ci.Name != "" || ci.ID == "" {
 		t.Errorf("unknown client: got name %q id %q", ci.Name, ci.ID)
 	}
 
-	if got := lookupIP(d, "not-an-ip", "abc123"); got != (ClientInfo{}) {
+	if got := lookupIP(d, "not-an-ip"); got != (ClientInfo{}) {
 		t.Errorf("unparsable client address should yield nothing, got %+v", got)
 	}
 }
 
 func TestDeviceIDModes(t *testing.T) {
 	addr := netip.MustParseAddr("10.0.0.1")
-	mac := mustMAC("3c:22:fb:11:22:33")
+	mac := testMAC()
 
 	d := newDeviceDB()
 
@@ -138,7 +138,7 @@ func TestDeviceIDModes(t *testing.T) {
 func TestSendDeviceIPDisabled(t *testing.T) {
 	d := newDeviceDB()
 	d.sendIP = false
-	if ci := lookupIP(d, "10.0.0.1", "abc123"); ci.IP != "" {
+	if ci := lookupIP(d, "10.0.0.1"); ci.IP != "" {
 		t.Errorf("IP = %q, want empty when device_ip is off", ci.IP)
 	}
 }
@@ -163,8 +163,8 @@ func TestSetHeaders(t *testing.T) {
 	}
 }
 
-func mustMAC(s string) net.HardwareAddr {
-	mac, err := net.ParseMAC(s)
+func testMAC() net.HardwareAddr {
+	mac, err := net.ParseMAC("3c:22:fb:11:22:33")
 	if err != nil {
 		panic(err)
 	}

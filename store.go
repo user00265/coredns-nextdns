@@ -5,25 +5,27 @@ import (
 	"sync/atomic"
 )
 
-// shards is the number of independently locked buckets in a store. Cache
-// lookups sit on the query path, so contention matters more than exactness.
-const shards = 256
-
 // store is a bounded, sharded key/value store for cache entries.
 //
 // Eviction is "drop an arbitrary entry when the shard is full", the same
 // strategy CoreDNS' own cache uses: a DNS cache is self-cleaning through TTLs,
 // so the LRU bookkeeping costs more than it saves.
-type store struct {
-	shards [shards]*storeShard
-	n      atomic.Int64 // total entries, so Len is O(1) on the query path
-}
+type (
+	store struct {
+		shards [shards]*storeShard
+		n      atomic.Int64 // total entries, so Len is O(1) on the query path
+	}
 
-type storeShard struct {
-	mu    sync.RWMutex
-	items map[uint64]*cacheEntry
-	size  int
-}
+	storeShard struct {
+		mu    sync.RWMutex
+		items map[uint64]*cacheEntry
+		size  int
+	}
+)
+
+// shards is the number of independently locked buckets in a store. Cache
+// lookups sit on the query path, so contention matters more than exactness.
+const shards = 256
 
 // newStore returns a store holding about capacity entries.
 //

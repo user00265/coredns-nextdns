@@ -42,7 +42,7 @@ func (f *deviceFile) read() (map[netip.Addr]deviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer fh.Close()
+	defer func() { _ = fh.Close() }()
 
 	switch f.format {
 	case "hosts":
@@ -94,7 +94,7 @@ func parseDnsmasqLeases(r io.Reader) (map[netip.Addr]deviceInfo, error) {
 		if fields[3] != "*" {
 			info.name = fields[3]
 		}
-		if mac, err := net.ParseMAC(fields[1]); err == nil {
+		if mac, macErr := net.ParseMAC(fields[1]); macErr == nil {
 			info.mac = mac
 		}
 		out[addr.Unmap()] = info
@@ -176,7 +176,7 @@ func readARP(path string) (map[netip.Addr]deviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer fh.Close()
+	defer func() { _ = fh.Close() }()
 
 	out := map[netip.Addr]deviceInfo{}
 	s := bufio.NewScanner(fh)
@@ -190,16 +190,16 @@ func readARP(path string) (map[netip.Addr]deviceInfo, error) {
 		}
 		// Flags 0x0 means the entry is incomplete and its MAC is not valid. An
 		// unparsable flags field is not a reason to trust the row either.
-		flags, err := strconv.ParseUint(strings.TrimPrefix(fields[2], "0x"), 16, 32)
-		if err != nil || flags == 0 {
+		flags, parseErr := strconv.ParseUint(strings.TrimPrefix(fields[2], "0x"), 16, 32)
+		if parseErr != nil || flags == 0 {
 			continue
 		}
-		addr, err := netip.ParseAddr(fields[0])
-		if err != nil {
+		addr, parseErr := netip.ParseAddr(fields[0])
+		if parseErr != nil {
 			continue
 		}
-		mac, err := net.ParseMAC(fields[3])
-		if err != nil || isZeroMAC(mac) {
+		mac, parseErr := net.ParseMAC(fields[3])
+		if parseErr != nil || isZeroMAC(mac) {
 			continue
 		}
 		out[addr.Unmap()] = deviceInfo{mac: mac}

@@ -154,11 +154,11 @@ func TestSetupDiscovery(t *testing.T) {
 	}
 
 	// Tuning may be written before the option it tunes.
-	if _, err := parseNextDNS(caddy.NewTestController("dns", `nextdns abc123 {
+	if _, parseErr := parseNextDNS(caddy.NewTestController("dns", `nextdns abc123 {
 		discovery_ttl 30m
 		discovery internal
-	}`)); err != nil {
-		t.Errorf("option order should not matter: %v", err)
+	}`)); parseErr != nil {
+		t.Errorf("option order should not matter: %v", parseErr)
 	}
 
 	// Explicit resolvers, with the default port filled in.
@@ -195,11 +195,13 @@ func TestSetupDiscovery(t *testing.T) {
 // lines: caddy's RemainingArgs reads to the end of the line, so a closing brace
 // sharing a line with an option is handed to the option as an argument.
 func corefile(options ...string) string {
-	s := "nextdns abc123 {\n"
+	var b strings.Builder
+	b.WriteString("nextdns abc123 {\n")
 	for _, o := range options {
-		s += "\t" + o + "\n"
+		b.WriteString("\t" + o + "\n")
 	}
-	return s + "}"
+	b.WriteByte('}')
+	return b.String()
 }
 
 func TestSetupBadOptions(t *testing.T) {
@@ -427,7 +429,8 @@ func TestReachableRoutes(t *testing.T) {
 
 func TestSetupDiscoveryWait(t *testing.T) {
 	n, err := parseNextDNS(caddy.NewTestController("dns", corefile(
-		"discovery internal", "discovery_wait 500ms")))
+		"discovery internal", "discovery_wait 500ms",
+	)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +440,8 @@ func TestSetupDiscoveryWait(t *testing.T) {
 
 	// Zero is the documented way to turn the hold off.
 	n, err = parseNextDNS(caddy.NewTestController("dns", corefile(
-		"discovery internal", "discovery_wait 0")))
+		"discovery internal", "discovery_wait 0",
+	)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +460,7 @@ func TestSetupDiscoveryWait(t *testing.T) {
 		{"discovery internal", "discovery_wait notaduration"},
 		{"discovery_wait 100ms"}, // no discovery
 	} {
-		if _, err := parseNextDNS(caddy.NewTestController("dns", corefile(options...))); err == nil {
+		if _, parseErr := parseNextDNS(caddy.NewTestController("dns", corefile(options...))); parseErr == nil {
 			t.Errorf("expected an error for %v", options)
 		}
 	}

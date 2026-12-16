@@ -17,6 +17,44 @@ import (
 	"github.com/miekg/dns"
 )
 
+type (
+	// endpoint is one DoH upstream: a base URL plus the literal addresses used to
+	// reach it without a prior DNS lookup.
+	endpoint struct {
+		base      string // e.g. https://dns.nextdns.io, no trailing slash
+		host      string // hostname used for TLS and for bootstrap matching
+		bootstrap []string
+		next      uint32 // rotates over bootstrap addresses
+	}
+
+	// dohClient talks DNS-over-HTTPS to one or more NextDNS endpoints.
+	dohClient struct {
+		endpoints []*endpoint
+		hc        *http.Client
+		timeout   time.Duration
+		userAgent string
+
+		mu sync.RWMutex
+		// lastMod records, per profile, when NextDNS last reported a configuration
+		// change. Anything cached before that timestamp was resolved under the old
+		// configuration and must not be served.
+		lastMod map[string]time.Time
+
+		// bootMu guards bootFailing, which tracks per host whether every bootstrap
+		// address is currently failing. It exists only so that state is logged on
+		// change rather than on every dial.
+		bootMu      sync.Mutex
+		bootFailing map[string]bool
+	}
+
+	dohOptions struct {
+		endpoints     []string
+		timeout       time.Duration
+		tlsServerName string
+		maxIdleConns  int
+	}
+)
+
 const (
 	dnsMessageMIME = "application/dns-message"
 
@@ -27,32 +65,25 @@ const (
 	defaultIdleConnTimeo = 90 * time.Second
 )
 
-// defaultEndpoints is the NextDNS anycast DoH service, with the well known
-// anycast addresses used to bootstrap the connection. Bootstrapping matters
-// here: this plugin *is* the resolver, so it cannot rely on the system resolver
-// to look up dns.nextdns.io without creating a startup dependency loop.
-var defaultEndpoints = []string{
-	"https://dns.nextdns.io#45.90.28.0,2a07:a8c0::,45.90.30.0,2a07:a8c1::",
-}
+var (
+	// defaultEndpoints is the NextDNS anycast DoH service, with the well known
+	// anycast addresses used to bootstrap the connection. Bootstrapping matters
+	// here: this plugin *is* the resolver, so it cannot rely on the system resolver
+	// to look up dns.nextdns.io without creating a startup dependency loop.
+	defaultEndpoints = []string{
+		"https://dns.nextdns.io#45.90.28.0,2a07:a8c0::,45.90.30.0,2a07:a8c1::",
+	}
 
-// wellKnownBootstrap gives the NextDNS hostnames their anycast addresses, so an
-// endpoint written by hostname still reaches NextDNS without a prior DNS
-// lookup. These are the addresses the official nextdns client uses; note dns1
-// and dns2 are deliberately different halves of the set, not the whole of it.
-var wellKnownBootstrap = map[string][]string{
-	"dns.nextdns.io":  {"45.90.28.0", "2a07:a8c0::", "45.90.30.0", "2a07:a8c1::"},
-	"dns1.nextdns.io": {"45.90.28.0", "2a07:a8c0::"},
-	"dns2.nextdns.io": {"45.90.30.0", "2a07:a8c1::"},
-}
-
-// endpoint is one DoH upstream: a base URL plus the literal addresses used to
-// reach it without a prior DNS lookup.
-type endpoint struct {
-	base      string // e.g. https://dns.nextdns.io, no trailing slash
-	host      string // hostname used for TLS and for bootstrap matching
-	bootstrap []string
-	next      uint32 // rotates over bootstrap addresses
-}
+	// wellKnownBootstrap gives the NextDNS hostnames their anycast addresses, so an
+	// endpoint written by hostname still reaches NextDNS without a prior DNS
+	// lookup. These are the addresses the official nextdns client uses; note dns1
+	// and dns2 are deliberately different halves of the set, not the whole of it.
+	wellKnownBootstrap = map[string][]string{
+		"dns.nextdns.io":  {"45.90.28.0", "2a07:a8c0::", "45.90.30.0", "2a07:a8c1::"},
+		"dns1.nextdns.io": {"45.90.28.0", "2a07:a8c0::"},
+		"dns2.nextdns.io": {"45.90.30.0", "2a07:a8c1::"},
+	}
+)
 
 // parseEndpoint parses "https://host[:port][/path][#ip1,ip2,...]".
 func parseEndpoint(s string) (*endpoint, error) {
@@ -74,7 +105,7 @@ func parseEndpoint(s string) (*endpoint, error) {
 
 	u, err := url.Parse(spec)
 	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint %q: %v", s, err)
+		return nil, fmt.Errorf("invalid endpoint %q: %w", s, err)
 	}
 	if u.Scheme != "https" {
 		return nil, fmt.Errorf("endpoint %q must use https", s)
@@ -119,33 +150,6 @@ func matchesNetwork(network, ip string) bool {
 	default:
 		return true
 	}
-}
-
-// dohClient talks DNS-over-HTTPS to one or more NextDNS endpoints.
-type dohClient struct {
-	endpoints []*endpoint
-	hc        *http.Client
-	timeout   time.Duration
-	userAgent string
-
-	mu sync.RWMutex
-	// lastMod records, per profile, when NextDNS last reported a configuration
-	// change. Anything cached before that timestamp was resolved under the old
-	// configuration and must not be served.
-	lastMod map[string]time.Time
-
-	// bootMu guards bootFailing, which tracks per host whether every bootstrap
-	// address is currently failing. It exists only so that state is logged on
-	// change rather than on every dial.
-	bootMu      sync.Mutex
-	bootFailing map[string]bool
-}
-
-type dohOptions struct {
-	endpoints     []string
-	timeout       time.Duration
-	tlsServerName string
-	maxIdleConns  int
 }
 
 func newDOHClient(o dohOptions) (*dohClient, error) {
@@ -252,12 +256,12 @@ func (c *dohClient) dial(ctx context.Context, network, addr string) (net.Conn, e
 
 	var lastErr error
 	for _, ip := range boot {
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
-		if err == nil {
+		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		if dialErr == nil {
 			c.noteBootstrap(host, false, nil)
 			return conn, nil
 		}
-		lastErr = err
+		lastErr = dialErr
 		bootstrapFailCount.WithLabelValues(host, ip).Inc()
 	}
 	c.noteBootstrap(host, true, lastErr)
@@ -293,7 +297,7 @@ func (c *dohClient) exchange(ctx context.Context, profile string, r *dns.Msg, ci
 	q.Id = 0
 	wire, err := q.Pack()
 	if err != nil {
-		return nil, fmt.Errorf("packing query: %v", err)
+		return nil, fmt.Errorf("packing query: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -301,11 +305,11 @@ func (c *dohClient) exchange(ctx context.Context, profile string, r *dns.Msg, ci
 
 	var lastErr error
 	for _, ep := range c.endpoints {
-		m, err := c.do(ctx, ep, profile, wire, ci)
-		if err == nil {
+		m, doErr := c.do(ctx, ep, profile, wire, ci)
+		if doErr == nil {
 			return m, nil
 		}
-		lastErr = err
+		lastErr = doErr
 		errorCount.WithLabelValues(ep.host).Inc()
 		if ctx.Err() != nil {
 			break
@@ -337,8 +341,8 @@ func (c *dohClient) do(ctx context.Context, ep *endpoint, profile string, wire [
 		return nil, err
 	}
 	defer func() {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
@@ -347,12 +351,12 @@ func (c *dohClient) do(ctx context.Context, ep *endpoint, profile string, wire [
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize))
 	if err != nil {
-		return nil, fmt.Errorf("%s: reading response: %v", ep.host, err)
+		return nil, fmt.Errorf("%s: reading response: %w", ep.host, err)
 	}
 
 	m := new(dns.Msg)
-	if err := m.Unpack(body); err != nil {
-		return nil, fmt.Errorf("%s: unpacking response: %v", ep.host, err)
+	if unpackErr := m.Unpack(body); unpackErr != nil {
+		return nil, fmt.Errorf("%s: unpacking response: %w", ep.host, unpackErr)
 	}
 
 	c.updateLastMod(profile, resp.Header.Get("X-Conf-Last-Modified"))

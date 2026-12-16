@@ -25,63 +25,68 @@ import (
 	clog "github.com/coredns/coredns/plugin/pkg/log"
 	"github.com/coredns/coredns/plugin/pkg/rcode"
 	"github.com/coredns/coredns/request"
-
 	"github.com/miekg/dns"
 )
 
-const pluginName = "nextdns"
+type (
+	// clientProfile maps a client subnet to a profile.
+	clientProfile struct {
+		prefix  netip.Prefix
+		profile string
+	}
 
-// version is reported in the User-Agent sent to NextDNS.
-const version = "0.1.0"
+	// NextDNS is the plugin handler.
+	NextDNS struct {
+		concurrent int64 // atomic, keep first for alignment on 32 bit
 
-// passthrough is the profile value that means "do not resolve this through
-// NextDNS, hand the query to the next plugin instead".
-const passthrough = "-"
+		// profile is the default NextDNS profile ID, used when no override matches.
+		profile string
+		// viewProfiles maps a CoreDNS view name to a profile ID.
+		viewProfiles map[string]string
+		// clientProfiles maps client subnets to profile IDs, longest prefix first.
+		clientProfiles []clientProfile
 
-// profileLabel is the metadata label another plugin can set to override the
-// profile used for a query. It wins over every other selection mechanism.
-const profileLabel = "nextdns/profile"
+		client  *dohClient
+		devices *deviceDB
+		cache   *msgCache
 
-var log = clog.NewWithPlugin(pluginName)
+		// labels identify this instance in the gauges it writes; see metricLabels.
+		labels metricLabels
 
-// ErrMaxConcurrent is returned when max_concurrent in-flight queries is exceeded.
-var ErrMaxConcurrent = errors.New("maximum concurrent queries exceeded")
+		// badProfile bounds the warning for an invalid profile from metadata: the
+		// value is set per query, so logging every occurrence would let a
+		// misbehaving plugin flood the log. Per instance rather than per process,
+		// so one server block cannot silence the diagnostic for another, and a
+		// reload re-arms it.
+		badProfile sync.Once
 
-// clientProfile maps a client subnet to a profile.
-type clientProfile struct {
-	prefix  netip.Prefix
-	profile string
-}
+		maxConcurrent int64
 
-// NextDNS is the plugin handler.
-type NextDNS struct {
-	concurrent int64 // atomic, keep first for alignment on 32 bit
+		Next plugin.Handler
+	}
+)
 
-	// profile is the default NextDNS profile ID, used when no override matches.
-	profile string
-	// viewProfiles maps a CoreDNS view name to a profile ID.
-	viewProfiles map[string]string
-	// clientProfiles maps client subnets to profile IDs, longest prefix first.
-	clientProfiles []clientProfile
+const (
+	pluginName = "nextdns"
 
-	client  *dohClient
-	devices *deviceDB
-	cache   *msgCache
+	// version is reported in the User-Agent sent to NextDNS.
+	version = "0.1.0"
 
-	// labels identify this instance in the gauges it writes; see metricLabels.
-	labels metricLabels
+	// passthrough is the profile value that means "do not resolve this through
+	// NextDNS, hand the query to the next plugin instead".
+	passthrough = "-"
 
-	// badProfile bounds the warning for an invalid profile from metadata: the
-	// value is set per query, so logging every occurrence would let a
-	// misbehaving plugin flood the log. Per instance rather than per process,
-	// so one server block cannot silence the diagnostic for another, and a
-	// reload re-arms it.
-	badProfile sync.Once
+	// profileLabel is the metadata label another plugin can set to override the
+	// profile used for a query. It wins over every other selection mechanism.
+	profileLabel = "nextdns/profile"
+)
 
-	maxConcurrent int64
+var (
+	log = clog.NewWithPlugin(pluginName)
 
-	Next plugin.Handler
-}
+	// ErrMaxConcurrent is returned when max_concurrent in-flight queries is exceeded.
+	ErrMaxConcurrent = errors.New("maximum concurrent queries exceeded")
+)
 
 // New returns a NextDNS with the defaults filled in.
 func New() *NextDNS {
@@ -116,7 +121,7 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		// long as the device keeps querying.
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeNameError)
-		w.WriteMsg(m)
+		_ = w.WriteMsg(m)
 		return dns.RcodeSuccess, nil
 	}
 
@@ -170,7 +175,7 @@ func (n *NextDNS) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		mismatchCount.WithLabelValues(server).Inc()
 		formerr := new(dns.Msg)
 		formerr.SetRcode(r, dns.RcodeFormatError)
-		w.WriteMsg(formerr)
+		_ = w.WriteMsg(formerr)
 		return dns.RcodeSuccess, nil
 	}
 
@@ -191,7 +196,7 @@ func (n *NextDNS) reply(state *request.Request, m *dns.Msg, server, profile stri
 	responseCount.WithLabelValues(server, profile, rcode.ToString(m.Rcode)).Inc()
 
 	m.Id = state.Req.Id
-	state.W.WriteMsg(m)
+	_ = state.W.WriteMsg(m)
 	return dns.RcodeSuccess, nil
 }
 

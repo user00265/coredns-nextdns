@@ -11,7 +11,6 @@ import (
 
 	"github.com/coredns/coredns/plugin/pkg/upstream"
 	"github.com/coredns/coredns/request"
-
 	"github.com/miekg/dns"
 )
 
@@ -36,6 +35,66 @@ import (
 // PTR query back through this same plugin, which would try to discover the name
 // of the client that asked it, forever.
 
+type (
+	// discoveryKey marks a context as belonging to a reverse lookup this plugin
+	// issued for itself.
+	discoveryKey struct{}
+
+	// resolveFunc resolves a reverse name to a hostname. It returns an empty name
+	// when the lookup succeeded but there is no PTR record. The writer is the one a
+	// self-directed lookup should present to the plugin chain; resolvers that leave
+	// the process ignore it.
+	resolveFunc func(ctx context.Context, arpa string, w dns.ResponseWriter) (string, error)
+
+	discoveryEntry struct {
+		name    string
+		expires time.Time
+	}
+
+	// discoverer keeps a small expiring table of client address to device name.
+	discoverer struct {
+		resolve resolveFunc
+		labels  metricLabels
+		ttl     time.Duration
+		// wait is how long a query is held on a cold miss, waiting for the lookup
+		// it just started. Zero answers immediately and lets the name catch up.
+		wait    time.Duration
+		retry   time.Duration
+		timeout time.Duration
+		max     int
+
+		// wg tracks the detached lookups so shutdown can join them instead of
+		// abandoning them mid-flight.
+		//
+		// A WaitGroup requires that an Add which takes the counter up from zero
+		// happens before any Wait. Queries can still be in flight when the server
+		// shuts down, so that ordering is not free here: closing is what buys it.
+		// Without it, an Add racing the last Done panics inside Done ("WaitGroup is
+		// reused before previous Wait has returned") — and that panic is not covered
+		// by lookup's recover, because the deferred Done runs after it. It would
+		// take down the whole process.
+		wg sync.WaitGroup
+
+		mu sync.Mutex
+		// closing is set before drain blocks, and no lookup may start once it is set.
+		closing bool
+		entries map[netip.Addr]discoveryEntry
+		// inflight maps an address being looked up to a channel closed when the
+		// result lands, so that every query waiting on that device is released
+		// together rather than only the one that started it.
+		inflight map[netip.Addr]chan struct{}
+	}
+
+	// discoveryWriter is the dns.ResponseWriter for a reverse lookup this plugin
+	// issues. The lookup runs after the query that triggered it has already been
+	// answered, so it cannot borrow that query's writer — the server is free to
+	// have recycled it. This carries a snapshot of the addresses instead and
+	// discards anything written to it.
+	discoveryWriter struct {
+		local, remote net.Addr
+	}
+)
+
 const (
 	// defaultDiscoveryTTL matches the official nextdns client, which expires a
 	// discovered name after five minutes, so that a rename or a reassigned DHCP
@@ -52,10 +111,6 @@ const (
 	maxDiscoveryInflight = 64
 )
 
-// discoveryKey marks a context as belonging to a reverse lookup this plugin
-// issued for itself.
-type discoveryKey struct{}
-
 func withDiscovery(ctx context.Context) context.Context {
 	return context.WithValue(ctx, discoveryKey{}, true)
 }
@@ -64,51 +119,6 @@ func withDiscovery(ctx context.Context) context.Context {
 func isDiscovery(ctx context.Context) bool {
 	v, _ := ctx.Value(discoveryKey{}).(bool)
 	return v
-}
-
-// resolveFunc resolves a reverse name to a hostname. It returns an empty name
-// when the lookup succeeded but there is no PTR record. The writer is the one a
-// self-directed lookup should present to the plugin chain; resolvers that leave
-// the process ignore it.
-type resolveFunc func(ctx context.Context, arpa string, w dns.ResponseWriter) (string, error)
-
-type discoveryEntry struct {
-	name    string
-	expires time.Time
-}
-
-// discoverer keeps a small expiring table of client address to device name.
-type discoverer struct {
-	resolve resolveFunc
-	labels  metricLabels
-	ttl     time.Duration
-	// wait is how long a query is held on a cold miss, waiting for the lookup
-	// it just started. Zero answers immediately and lets the name catch up.
-	wait    time.Duration
-	retry   time.Duration
-	timeout time.Duration
-	max     int
-
-	// wg tracks the detached lookups so shutdown can join them instead of
-	// abandoning them mid-flight.
-	//
-	// A WaitGroup requires that an Add which takes the counter up from zero
-	// happens before any Wait. Queries can still be in flight when the server
-	// shuts down, so that ordering is not free here: closing is what buys it.
-	// Without it, an Add racing the last Done panics inside Done ("WaitGroup is
-	// reused before previous Wait has returned") — and that panic is not covered
-	// by lookup's recover, because the deferred Done runs after it. It would
-	// take down the whole process.
-	wg sync.WaitGroup
-
-	mu sync.Mutex
-	// closing is set before drain blocks, and no lookup may start once it is set.
-	closing bool
-	entries map[netip.Addr]discoveryEntry
-	// inflight maps an address being looked up to a channel closed when the
-	// result lands, so that every query waiting on that device is released
-	// together rather than only the one that started it.
-	inflight map[netip.Addr]chan struct{}
 }
 
 func newDiscoverer() *discoverer {
@@ -280,10 +290,10 @@ func (d *discoverer) store(addr netip.Addr, name string, ttl time.Duration) {
 	d.labels.set(discoveryEntries, float64(n))
 }
 
-// drain blocks until the in-flight lookups finish, or until max elapses. The
+// drain blocks until the in-flight lookups finish, or until maxWait elapses. The
 // bound matters because a lookup can only be as slow as its own timeout, but
 // shutdown should not be hostage to a resolver that never answers at all.
-func (d *discoverer) drain(max time.Duration) {
+func (d *discoverer) drain(maxWait time.Duration) {
 	if d == nil {
 		return
 	}
@@ -302,8 +312,8 @@ func (d *discoverer) drain(max time.Duration) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(max):
-		log.Warningf("Device discovery lookups still running after %s, abandoning them", max)
+	case <-time.After(maxWait):
+		log.Warningf("Device discovery lookups still running after %s, abandoning them", maxWait)
 	}
 }
 
@@ -345,7 +355,7 @@ func externalResolver(addrs []string) resolveFunc {
 				continue
 			}
 			if m.Truncated {
-				if m2, _, err := tcp.ExchangeContext(ctx, req, addr); err == nil {
+				if m2, _, tcpErr := tcp.ExchangeContext(ctx, req, addr); tcpErr == nil {
 					m = m2
 				}
 			}
@@ -380,15 +390,6 @@ func ptrName(m *dns.Msg) (string, error) {
 		}
 	}
 	return "", nil
-}
-
-// discoveryWriter is the dns.ResponseWriter for a reverse lookup this plugin
-// issues. The lookup runs after the query that triggered it has already been
-// answered, so it cannot borrow that query's writer — the server is free to
-// have recycled it. This carries a snapshot of the addresses instead and
-// discards anything written to it.
-type discoveryWriter struct {
-	local, remote net.Addr
 }
 
 func (w discoveryWriter) LocalAddr() net.Addr         { return w.local }

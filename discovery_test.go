@@ -14,19 +14,8 @@ import (
 	"github.com/coredns/coredns/plugin/pkg/dnstest"
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/coredns/coredns/request"
-
 	"github.com/miekg/dns"
 )
-
-// lookupIP builds the ClientInfo for a client address, the way ServeDNS would.
-func lookupIP(d *deviceDB, ip, profile string) ClientInfo {
-	w := discoveryWriter{
-		local:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53},
-		remote: &net.UDPAddr{IP: net.ParseIP(ip), Port: 40000},
-	}
-	state := &request.Request{W: w, Req: query("example.org.", dns.TypeA)}
-	return d.lookup(context.Background(), state, profile, true)
-}
 
 // stubResolver is a resolveFunc that records what it was asked and answers from
 // a fixed table, blocking until released when a gate is supplied.
@@ -35,6 +24,18 @@ type stubResolver struct {
 	err   error
 	calls atomic.Int64
 	gate  chan struct{}
+}
+
+var testLocal = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+
+// lookupIP builds the ClientInfo for a client address, the way ServeDNS would.
+func lookupIP(d *deviceDB, ip string) ClientInfo {
+	w := discoveryWriter{
+		local:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53},
+		remote: &net.UDPAddr{IP: net.ParseIP(ip), Port: 40000},
+	}
+	state := &request.Request{W: w, Req: query("example.org.", dns.TypeA)}
+	return d.lookup(context.Background(), state, "abc123", true)
 }
 
 func (s *stubResolver) resolve(ctx context.Context, arpa string, _ dns.ResponseWriter) (string, error) {
@@ -67,7 +68,7 @@ func newTestDiscoverer(s *stubResolver) *discoverer {
 // settle waits for the background lookups to finish.
 func settle(t *testing.T, d *discoverer) {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		d.mu.Lock()
 		n := len(d.inflight)
 		d.mu.Unlock()
@@ -80,8 +81,6 @@ func settle(t *testing.T, d *discoverer) {
 }
 
 func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
-
-var testLocal = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
 
 // The lookup happens off the query path: the first query gets no name, and by
 // the time the device asks again the name is there.
@@ -129,7 +128,7 @@ func TestDiscoverySingleFlight(t *testing.T) {
 	d := newTestDiscoverer(s)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -177,7 +176,7 @@ func TestDiscoveryNegativeResultIsCached(t *testing.T) {
 	d := newTestDiscoverer(s)
 	d.retry = time.Hour
 
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		d.name(context.Background(), addr("192.168.1.9"), testLocal, true)
 		settle(t, d)
 	}
@@ -215,7 +214,7 @@ func TestDiscoveryTableIsBounded(t *testing.T) {
 	d := newTestDiscoverer(s)
 	d.max = 10
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		d.store(addr(netip.AddrFrom4([4]byte{10, 0, byte(i / 256), byte(i % 256)}).String()), "x", time.Minute)
 	}
 	d.mu.Lock()
@@ -231,7 +230,7 @@ func TestDiscoveryInflightIsBounded(t *testing.T) {
 	d := newTestDiscoverer(s)
 	defer close(s.gate)
 
-	for i := 0; i < maxDiscoveryInflight+50; i++ {
+	for i := range maxDiscoveryInflight + 50 {
 		d.name(context.Background(), addr(netip.AddrFrom4([4]byte{10, 0, byte(i / 256), byte(i % 256)}).String()), testLocal, true)
 	}
 
@@ -262,10 +261,10 @@ func TestDiscoveryOnlyWhenUnnamed(t *testing.T) {
 	d.static[addr("10.0.0.1")] = "From-Corefile"
 	d.learned = map[netip.Addr]deviceInfo{addr("10.0.0.2"): {name: "from-lease"}}
 
-	if got := lookupIP(d, "10.0.0.1", "abc123"); got.Name != "From-Corefile" {
+	if got := lookupIP(d, "10.0.0.1"); got.Name != "From-Corefile" {
 		t.Errorf("Name = %q, want the Corefile name", got.Name)
 	}
-	if got := lookupIP(d, "10.0.0.2", "abc123"); got.Name != "from-lease" {
+	if got := lookupIP(d, "10.0.0.2"); got.Name != "from-lease" {
 		t.Errorf("Name = %q, want the lease name", got.Name)
 	}
 	if got := s.calls.Load(); got != 0 {
@@ -275,10 +274,10 @@ func TestDiscoveryOnlyWhenUnnamed(t *testing.T) {
 	// An unnamed device does get looked up, and the result is normalised the
 	// same way any other discovered name is.
 	s.names["3.0.0.10.in-addr.arpa."] = "from-ptr.lan."
-	lookupIP(d, "10.0.0.3", "abc123")
+	lookupIP(d, "10.0.0.3")
 	settle(t, d.discovery)
 
-	if got := lookupIP(d, "10.0.0.3", "abc123"); got.Name != "from-ptr" {
+	if got := lookupIP(d, "10.0.0.3"); got.Name != "from-ptr" {
 		t.Errorf("Name = %q, want the PTR target with its domain stripped", got.Name)
 	}
 }
@@ -287,7 +286,7 @@ func TestDiscoveryOnlyWhenUnnamed(t *testing.T) {
 // try to discover the name of the client that asked it, forever. The guard also
 // keeps these lookups off NextDNS entirely.
 func TestDiscoveryQueryIsNeverSentUpstream(t *testing.T) {
-	c, cap := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
+	c, captured := fakeNextDNS(t, "example.org. 300 IN A 127.0.0.1")
 	n := newTestPlugin(t, c, "abc123")
 	n.Next = nil // nothing behind us, the usual placement
 
@@ -303,7 +302,7 @@ func TestDiscoveryQueryIsNeverSentUpstream(t *testing.T) {
 	if rec.Msg == nil || rec.Msg.Rcode != dns.RcodeNameError {
 		t.Errorf("got %v, want NXDOMAIN when nothing can answer", rec.Msg)
 	}
-	if cap.calls.Load() != 0 {
+	if captured.calls.Load() != 0 {
 		t.Error("a discovery lookup was sent to NextDNS")
 	}
 }
@@ -311,7 +310,7 @@ func TestDiscoveryQueryIsNeverSentUpstream(t *testing.T) {
 // A reverse zone can legitimately be served by a plugin behind this one, so the
 // guard has to offer the query onward rather than swallowing it.
 func TestDiscoveryQueryCanBeAnsweredByNext(t *testing.T) {
-	c, cap := fakeNextDNS(t, "")
+	c, captured := fakeNextDNS(t, "")
 	n := newTestPlugin(t, c, "abc123")
 	n.Next = plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 		m := new(dns.Msg)
@@ -332,7 +331,7 @@ func TestDiscoveryQueryCanBeAnsweredByNext(t *testing.T) {
 	if ptr, ok := rec.Msg.Answer[0].(*dns.PTR); !ok || ptr.Ptr != "behind.lan." {
 		t.Errorf("got %v, want behind.lan.", rec.Msg.Answer[0])
 	}
-	if cap.calls.Load() != 0 {
+	if captured.calls.Load() != 0 {
 		t.Error("a discovery lookup was sent to NextDNS")
 	}
 }
@@ -547,7 +546,7 @@ func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 	}()
 
 	// Let wait mark the discoverer as closing.
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		d.mu.Lock()
 		closing := d.closing
 		d.mu.Unlock()
@@ -559,7 +558,7 @@ func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 
 	// A brand new address must not start a lookup now.
 	before := s.calls.Load()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		d.name(context.Background(), addr(netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}).String()), testLocal, true)
 	}
 	if got := s.calls.Load(); got != before {
@@ -578,7 +577,7 @@ func TestDiscoveryRefusesNewLookupsWhileShuttingDown(t *testing.T) {
 // recover can help, so it takes the process down. The runtime reports it as
 // "sync: WaitGroup is reused before previous Wait has returned".
 func TestDiscoveryShutdownUnderLoad(t *testing.T) {
-	for round := 0; round < 300; round++ {
+	for round := range 300 {
 		release := make(chan struct{})
 		s := &stubResolver{names: map[string]string{}, gate: release}
 		d := newTestDiscoverer(s)
@@ -597,12 +596,12 @@ func TestDiscoveryShutdownUnderLoad(t *testing.T) {
 
 		// Release the in-flight lookup and start new ones at the same instant.
 		var wg sync.WaitGroup
-		for i := 0; i < 4; i++ {
+		for i := range 4 {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
 				<-waiting
-				for j := 0; j < 25; j++ {
+				for j := range 25 {
 					d.name(context.Background(),
 						addr(netip.AddrFrom4([4]byte{10, byte(round), byte(i), byte(j)}).String()), testLocal, true)
 				}
@@ -618,7 +617,8 @@ func TestDiscoveryShutdownUnderLoad(t *testing.T) {
 // tests, since externalResolver is otherwise never executed.
 func startPTRServer(t *testing.T, h dns.HandlerFunc) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
